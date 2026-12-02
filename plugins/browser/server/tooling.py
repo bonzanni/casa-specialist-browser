@@ -435,7 +435,7 @@ def _finish(spec: dict, delivery: "Delivery | None", text_: str, is_error: bool,
     if len(text_) > MAX_RESULT_CHARS and not spec.get("receipt"):
         text_ = text_[:MAX_RESULT_CHARS - len(copy_text.RESULT_CUT)] + copy_text.RESULT_CUT
     if notes and not spec.get("receipt"):
-        text_ = "\n".join([text_, *notes])
+        text_ = "\n".join([text_, *dict.fromkeys(notes)])   # each note once, in order
     notes.clear()
     head = _answers_head(spec, delivery, stopped)
     if head:

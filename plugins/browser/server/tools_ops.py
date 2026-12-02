@@ -242,8 +242,14 @@ def ask_sign_in(args: dict, delivery) -> str:
 def handed_over(binding) -> str:
     """How the turn ends once the operator has the hand-over (the model sees this only
     on Casa's proof of delivery: a withheld post replaces the result)."""
-    return (copy_text.HANDED_OVER_SILENT if binding.requester_kind == "operator_resident"
-            else copy_text.HANDED_OVER_LINE)
+    return copy_text.say("HANDED_OVER_SILENT" if binding.requester_kind == "operator_resident"
+                         else "HANDED_OVER_LINE")
+
+
+def _answer_sent(binding) -> str:
+    """How show_sources' result ends once the answer is out: in the specialist's own chat
+    session nothing is waited for (`ANSWER_SENT`); elsewhere as a hand-over ends."""
+    return copy_text.say("ANSWER_SENT") if session.in_tree() else handed_over(binding)
 
 
 # -- the tap tools -----------------------------------------------------------------------
@@ -457,7 +463,7 @@ def resume_answers(run_id: str) -> None:
         if session.in_tree():
             continue
         if receipt is None:
-            tooling.note(copy_text.ANSWER_IN_PROGRESS)
+            tooling.note(copy_text.say("ANSWER_IN_PROGRESS"))
         else:
             tooling.note(copy_text.ANSWER_APPLIED.format(receipt=receipt))
 
@@ -708,7 +714,9 @@ def handoff_files(args: dict) -> str:
     run_id = args["run_id"]
     _file_of_run(run_id, args["file_ids"])
     binding, client = _prelude(run_id)
-    if binding.requester_kind != "specialist":
+    # in the specialist's own chat session the task says who the files are for, and this tool
+    # is the one for a colleague
+    if binding.requester_kind != "specialist" and not session.in_tree():
         return copy_text.FILE_FOR_OPERATOR
     done = []
     for fid in args["file_ids"]:
@@ -787,17 +795,17 @@ def _finish_answered(binding, client, run_id: str, finish: dict, ended: bool, n:
     confirmed, or one the app would not finish, is left to run_finish, and the sweep's retry
     finishes it if no call does."""
     if ended:
-        return copy_text.SOURCES_PREPARED.format(n=n, ending=handed_over(binding))
+        return copy_text.SOURCES_PREPARED.format(n=n, ending=_answer_sent(binding))
     files = [d.file_id for d in state.run_file_deliveries(run_id)]
     if unresolved_files(run_id) or undelivered(run_id, files):
-        return copy_text.SOURCES_PREPARED.format(n=n, ending=copy_text.SOURCES_FINISH)
+        return copy_text.SOURCES_PREPARED.format(n=n, ending=copy_text.say("SOURCES_FINISH"))
     client.bounded = False
     try:
         after = close_run(client, binding, run_id, "finish", finish)
     except (AppError, Refused):
-        return copy_text.SOURCES_PREPARED.format(n=n, ending=copy_text.SOURCES_FINISH)
+        return copy_text.SOURCES_PREPARED.format(n=n, ending=copy_text.say("SOURCES_FINISH"))
     return copy_text.SOURCES_FINISHED.format(n=n, status=finish["expectation_status"],
-                                             after=after, ending=handed_over(binding))
+                                             after=after, ending=_answer_sent(binding))
 
 
 @tool("show_sources", "Send the operator your answer to an open-web question with its sources "
@@ -821,7 +829,7 @@ def show_sources(args: dict, delivery) -> str:
     if binding.requester_kind == "specialist":
         return copy_text.SOURCES_FOR_SPECIALIST
     if state.answer_of(run_id) is not None:     # v0.1.27: an answer is never sent twice
-        return copy_text.SOURCES_ALREADY
+        return copy_text.say("SOURCES_ALREADY")
     answer = _answer_text(args["answer"])
     recorded = {s["source_id"]: s for s in wire.parse_sources(client.request(
         "GET", f"/v1/control/runs/{run_id}/sources", control=True))}

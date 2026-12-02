@@ -332,7 +332,7 @@ def _app_note(step: dict, run_id: str, posting: bool) -> str | None:
     """The fixed sentence for an app-started judgement's outcome."""
     outcome = step["outcome"]
     if outcome == "asked":
-        return None if posting else copy_text.LOGIN_ASKED.format(run_id=run_id)
+        return None if posting else copy_text.say("LOGIN_ASKED").format(run_id=run_id)
     if outcome == "login_needed":
         return copy_text.LOGIN_NONE
     if outcome == "credential_saved":
@@ -362,11 +362,18 @@ def _run_state(client, run_id: str) -> str:
 
 
 def _queue_next(binding: state.RunBinding) -> str:
+    """The sentence on the request's next run, after asking for the turn that carries it on.
+    In the specialist's own chat session no turn is asked for a request started there (the
+    process already owns its every run): the next run is named, to carry on with. A request
+    whose own turns carry it on is still handed to a new turn from there, and nothing is said
+    of it to a session that may not drive it."""
     nxt = state.next_in_group(binding.request_group)
     if nxt is None:
         return ""
+    if session.in_tree() and state.ref_in_tree(nxt):
+        return copy_text.say("NEXT_QUEUED").format(run_id=nxt)
     continuation.queue(binding.binding_ref, nxt, "next_run")
-    return copy_text.NEXT_QUEUED
+    return "" if session.in_tree() else copy_text.NEXT_QUEUED
 
 
 def _sites(client) -> dict[str, dict]:
@@ -623,7 +630,7 @@ def question_notes(run_id: str, question_id: str, now: float) -> list[str]:
     for g in state.question_cards(run_id, question_id):
         s = state.card_state(g.group)
         if s.answered_kind is not None:
-            return [] if session.in_tree() else [copy_text.ANSWER_IN_PROGRESS]
+            return [] if session.in_tree() else [copy_text.say("ANSWER_IN_PROGRESS")]
         if s.voided:
             withheld = withheld or s.void_reason == "withheld"
             continue
@@ -792,7 +799,7 @@ def _continue_run_id(run_id: str, client_factory) -> str:
         untold = untold and state.answer_of(run_id) is None     # v0.1.27: the operator has its answer
         state.mark_terminal(run_id)
         return " ".join([copy_text.ALREADY_FINISHED.format(state=final),
-                         copy_text.ENDED_TELL if untold else copy_text.ENDED_TOLD, *lines])
+                         copy_text.ENDED_TELL if untold else copy_text.say("ENDED_TOLD"), *lines])
     # a run waiting for the sign-in code it asked its requester for is not driven
     # (checked before the stall check: such a wake is not an idle one); an expired request is
     # said once.
@@ -800,13 +807,13 @@ def _continue_run_id(run_id: str, client_factory) -> str:
     never_came = False
     if hold is not None:
         if hold.until > time.time():
-            return "\n".join([copy_text.CODE_WAITING, *lines])
+            return "\n".join([copy_text.say("CODE_WAITING"), *lines])
         state.drop_code_hold(run_id)
         never_came = not hold.redeemed
     continuation.take(run_id)
     if state.answer_of(run_id) is not None:
         # v0.1.27: the operator has its answer; the sweep wakes such a run only for its files
-        return "\n".join([f"Run {run_id}: {entry['state']}.", copy_text.ANSWERED_BRIEF,
+        return "\n".join([f"Run {run_id}: {entry['state']}.", copy_text.say("ANSWERED_BRIEF"),
                           *unresolved_files(run_id), *lines])
     if state.answers_in_progress(run_id):
         _resume_answers(run_id)
@@ -1102,7 +1109,7 @@ def _step_sentence(step: dict, client=None, run_id: str | None = None) -> str:
     """The one sentence for an outcome that is not `done`."""
     outcome = step["outcome"]
     if outcome == "asked":
-        return copy_text.STEP_ASKED
+        return copy_text.say("STEP_ASKED")
     if outcome == "look_first":
         return copy_text.STEP_LOOK_FIRST.format(note=step["note"])
     if outcome == "not_run":
@@ -1146,12 +1153,12 @@ def _withdraw_for_plan(client, run_id: str) -> None:
 def _asked_sentence(client, run_id: str, planned: bool) -> str:
     """What an asked step says: a question a plan could still widen offers that first."""
     if planned:
-        return copy_text.STEP_ASKED
+        return copy_text.say("STEP_ASKED")
     try:
         may_replace = _plan_may_replace(client, run_id) is not None
     except AppError:
         may_replace = False
-    return copy_text.STEP_ASKED_PLAN if may_replace else copy_text.STEP_ASKED
+    return copy_text.say("STEP_ASKED_PLAN" if may_replace else "STEP_ASKED")
 
 
 @tool("run_act",
@@ -1341,9 +1348,9 @@ def request_login_code(args: dict) -> str:
         state.put_code_hold(run_id, site_id, token, binding.requester_id,
                             binding.requester_kind, now)
     state.touch_run(run_id)
-    line = copy_text.CODE_REQUEST.format(site=_site_label(client, site_id), run_id=run_id,
-                                         token=token)
-    return copy_text.CODE_REQUESTED.format(line=line)
+    line = copy_text.say("CODE_REQUEST").format(site=_site_label(client, site_id),
+                                                run_id=run_id, token=token)
+    return copy_text.say("CODE_REQUESTED").format(line=line)
 
 
 @tool("run_login_code",
@@ -1423,7 +1430,7 @@ def _wait_notes(run_id: str, st: str, client) -> list[str]:
         return [copy_text.RUN_ENDED.format(state=st)]
     if st not in WAITING:
         return []
-    notes = [copy_text.END_TURN_WAITING]
+    notes = [copy_text.say("END_TURN_WAITING")]
     now = time.time()
     if st == "waiting_approval" and state.open_card(run_id, now, "question") is None:
         notes.append(copy_text.POST_CARD_FIRST)
@@ -1763,12 +1770,13 @@ def undelivered(run_id: str, file_ids: list[str]) -> list[str]:
 
 def _answered_ending(answered: state.Answered) -> str:
     """v0.1.27: how a finish of a run show_sources answered ends: silent once Casa confirmed the
-    message delivered; otherwise (withheld, or its outcome not known) one plain line that it may
+    message delivered (`ANSWER_SENT`; in the specialist's own chat session one line saying it
+    was sent); otherwise (withheld, or its outcome not known) one plain line that it may
     not have reached the operator, never the answer again (a silent finish would drop a withheld
     post's warning)."""
     status = state.recorded_status(answered.reference)
     return copy_text.ANSWERED_WITH_SOURCES + " " + (
-        copy_text.HANDED_OVER_SILENT if status == "delivered" else copy_text.ANSWER_UNCONFIRMED)
+        copy_text.say("ANSWER_SENT" if status == "delivered" else "ANSWER_UNCONFIRMED"))
 
 
 @tool("run_finish",
@@ -1805,7 +1813,7 @@ def run_finish(args: dict, delivery) -> str:
         _, after = _end_run(args, "finish", body)
     else:
         after = close_run(compatible_client(bounded=False), binding, run_id, "finish", body)
-    to_operator = (copy_text.SPEAK_TO_THE_OPERATOR
+    to_operator = (copy_text.say("SPEAK_TO_THE_OPERATOR")
                    if binding.requester_kind == "operator_resident" else "")
     if to_operator and answered is not None:
         # v0.1.27: show_sources already gave the operator the answer (or Casa's line about it, when Casa

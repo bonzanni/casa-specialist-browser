@@ -207,7 +207,7 @@ FINISHED = "Finished the run ({status})."
 SPEAK_TO_THE_OPERATOR = (" Your answer reaches the operator in their own chat: speak to them as "
                          "you (\"the time you set\"), never as \"the operator\".")
 #: v0.1.27: the run's answer went out with show_sources, so the finish never asks for it: it
-#: ends silent once Casa confirmed it delivered (HANDED_OVER_SILENT), else with
+#: ends silent once Casa confirmed it delivered (ANSWER_SENT), else with
 #: ANSWER_UNCONFIRMED
 ANSWERED_FINISHED = "The run is already finished."
 #: v0.1.27: Casa did not confirm the answer's message reached the operator
@@ -524,9 +524,25 @@ CODE_NEVER_CAME = ("The sign-in code you asked for did not come in 10 minutes. O
 
 
 # -- the same sentence in the specialist's own chat session ------------------------------------
+#: a run_finish after show_sources posted the answer, and show_sources' own result when it
+#: finished the run: the operator has the answer, and nothing is waited for
+ANSWER_SENT = HANDED_OVER_SILENT
+
 #: name -> what that sentence says in the specialist's own chat session, where a call waits
 #: for the operator and no turn ends to be continued
 TREE_FORM = {
+    "END_TURN_WAITING": WAIT_AGAIN,
+    "HANDED_OVER_SILENT": ("The operator has it. Call run_wait now and write nothing: it "
+                           "returns when they have answered, or when the question has lapsed."),
+    "HANDED_OVER_LINE": ("The operator has it. Call run_wait now and write nothing: it "
+                         "returns when they have answered, or when the question has lapsed."),
+    "STEP_ASKED": STEP_ASKED.replace("then end your turn; the answer continues the run.",
+                                     "then call run_wait: it returns with their answer."),
+    "STEP_ASKED_PLAN": STEP_ASKED_PLAN.replace(
+        "then end your turn; the answer continues the run.",
+        "then call run_wait: it returns with their answer."),
+    "LOGIN_ASKED": LOGIN_ASKED.replace("then end your turn.",
+                                       "then call run_wait: it returns with their answer."),
     "QUESTION_OPEN": ("The operator's question about this is open. Call run_wait: it returns "
                       "when they have answered."),
     "QUESTION_UNCONFIRMED": ("The operator's question is still being delivered. Call run_wait "
@@ -540,6 +556,41 @@ TREE_FORM = {
                     "view waits for them on Casa Browser's page, then call run_wait."),
     "STOPPED": ("The operator stopped this browsing themselves and has been told. Make no more "
                 "calls for it. End now; your result is one line saying they stopped it."),
+    "CODE_REQUEST": ("I need the sign-in code the {site} site just emailed (only an email from "
+                     "{site}, received in the last few minutes), for run {run_id}. Resume me "
+                     "with the code."),
+    "CODE_REQUESTED": ("End now with exactly this line as your whole result; you are resumed "
+                       "with the code, and the run waits up to 10 minutes for it:\n{line}"),
+    "CODE_WAITING": ("This run is still waiting for the sign-in code you asked for. End with "
+                     "one line saying you still need it."),
+    "ENDED_TOLD": "Whoever gave you the task was already told how it ended.",
+    "NEXT_QUEUED": " The next run of this request is {run_id}: carry on with it.",
+    "ANSWER_UNCONFIRMED": ("Casa could not confirm that message reached the operator: say in "
+                           "your result that your answer may not have reached them and that "
+                           "they can ask again, and never repeat the answer."),
+    "ANSWERED_BRIEF": ANSWERED_BRIEF.replace("; end your turn as its result says.", "."),
+    "SOURCES_ALREADY": SOURCES_ALREADY.replace("; end your turn as its result says.", "."),
+    "SOURCES_FINISH": SOURCES_FINISH.replace(" and end your turn as its result says.", "."),
+    "ANSWER_SENT": ("The operator has the answer with its sources. Do not send it again; say in "
+                    "your result that it was sent."),
+    "SPEAK_TO_THE_OPERATOR": (" Your result goes to the Fido the operator talks to, not to the "
+                              "operator: say what you found or did, and what you showed them."),
+}
+
+#: name -> why that sentence is never said in the specialist's own chat session (a dict
+#: entry by `NAME['key']`)
+NOT_IN_A_TREE = {
+    "END_TURN_BOUND": "the turn bound and the step bound do not apply there",
+    "BY_CODE['turn_bound']": "the turn bound and the step bound do not apply there",
+    "END_TURN_STEPS": "the turn bound and the step bound do not apply there",
+    "CONFIRMATION_SILENT": ("Casa admits every request at once since 0.388.0, and that session "
+                            "needs 0.389.0"),
+    "CONFIRMATION_LINE": ("Casa admits every request at once since 0.388.0, and that session "
+                          "needs 0.389.0"),
+    "ADMISSION_STILL_PENDING": ("Casa admits every request at once since 0.388.0, and that "
+                                "session needs 0.389.0"),
+    "CONTINUATION_ENDING": "continue_run has no ending there",
+    "FILE_FOR_OPERATOR": "handoff_files does not refuse there",
 }
 
 

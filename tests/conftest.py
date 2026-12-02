@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -69,6 +71,39 @@ def _fresh_turn_steps():
     if module is not None:
         module.calls_made = 0
     yield
+
+
+#: what a result in the specialist's own chat session never says: there no turn ends to be
+#: continued later, and nothing relays a result as the operator's assistant
+TURN_END = re.compile(r"(?i)end your turn|ends your turn|<silent/>|fresh turn|continuation turn"
+                      r"|first turn|assistant")
+
+
+@pytest.fixture(autouse=True)
+def _no_turn_end_in_a_tree(monkeypatch):
+    """Every result a tool gives while `CASA_SESSION_KIND=main` is checked: one that speaks of
+    a turn's end, the silence marker or the operator's assistant fails the test that produced
+    it, naming the tool. A call made on another thread (the server's) is reported when the
+    test ends."""
+    import tooling
+    real = tooling.call
+    seen: list[str] = []
+
+    def checked(name, arguments):
+        text, is_error = real(name, arguments)
+        if os.environ.get("CASA_SESSION_KIND") == "main" and isinstance(text, str):
+            hit = TURN_END.search(text)
+            if hit:
+                problem = (f"{name} said {hit.group(0)!r} in the specialist's own chat "
+                           f"session:\n{text}")
+                if threading.current_thread() is threading.main_thread():
+                    pytest.fail(problem)
+                seen.append(problem)
+        return text, is_error
+    monkeypatch.setattr(tooling, "call", checked)
+    yield
+    if seen:
+        pytest.fail("\n\n".join(seen))
 
 
 @pytest.fixture

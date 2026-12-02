@@ -358,7 +358,7 @@ def test_every_call_claims_the_requests_runs(tree):
     # a helper resumed after a restart that only checks where its run stands
     _left_behind((r1, r2), gone)
     state.put_code_hold(r1, "s1", "ctoken", "assistant", "operator_resident", time.time())
-    assert tree.ok("continue_run", run_ref=r1) == copy_text.CODE_WAITING
+    assert tree.ok("continue_run", run_ref=r1) == copy_text.TREE_FORM["CODE_WAITING"]
     assert state.owner_alive(r1) and state.owner_alive(r2)
     assert [row[1] for row in _leases()] == [os.getpid()] * 2
 
@@ -436,7 +436,7 @@ def test_a_tree_call_may_work_on_any_tree_run(tree):
 
     # a sign-in code is entered with no request token
     tree.app.code_sites[run] = "s1"
-    assert "End your turn now" in tree.ok("request_login_code", run_id=run)
+    assert tree.ok("request_login_code", run_id=run).startswith("End now with exactly this line")
     tree.casa.calls.clear()
     assert tree.ok("run_login_code", run_id=run, code=CODE) == copy_text.CODE_SIGNED_IN
     assert tree.app.codes == [CODE] and len(tree.app.posts("/login-code")) == 1

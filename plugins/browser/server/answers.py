@@ -36,8 +36,10 @@ def head(run_id: str) -> list[str]:
     answer of the run is still being applied, the sentence that says so."""
     untold = state.untold_answers(run_id)
     lines = [line(answer) for answer in untold]
+    # read before anything is marked: a read that fails then leaves every answer untold
+    in_progress = bool(state.answers_in_progress(run_id))
     state.mark_answers_told([answer.hash for answer in untold])
-    if state.answers_in_progress(run_id):
+    if in_progress:
         lines.append(copy_text.say("ANSWER_IN_PROGRESS"))
     return lines
 
