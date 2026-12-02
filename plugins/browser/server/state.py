@@ -950,9 +950,10 @@ def finish_pending_admission(request_key: str, outcome: str) -> None:
 
 
 # -- a request driven in a tree ---------------------------------------------------------
-# A request started from the specialist's own chat session is marked when its runs are
-# posted, and the mark never moves: one process carries such a request to its end, with no
-# turn bound, and Casa is never asked to continue it. Every other request keeps mark 0.
+# A request started from the specialist's own chat session is marked before its first run is
+# created (`tools_run.submit`, the only writer), and the mark never moves: one process
+# carries such a request to its end, with no turn bound, and Casa is never asked to continue
+# it. Every other request keeps mark 0.
 
 def set_request_tree(request_key: str, tree: bool) -> None:
     with _tx() as con:

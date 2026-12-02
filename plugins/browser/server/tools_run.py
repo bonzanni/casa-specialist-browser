@@ -18,6 +18,7 @@ import collections
 import datetime
 import hashlib
 import json
+import logging
 import re
 import secrets
 import time
@@ -37,6 +38,8 @@ import tooling
 import wire
 from app_client import AppError, compatible_client
 from tooling import ID, Refused, enum, ids, obj, text, tool
+
+log = logging.getLogger("browser.tools_run")
 
 TERMINAL = wire.TERMINAL_STATES
 WAITING = ("waiting_approval", "waiting_live", "live")
@@ -442,7 +445,12 @@ def _on_answer(key: str, answer: casa_broker.AdmissionAnswer, client) -> str:
 def submit(key: str, client) -> str:
     """Create every admitted run of a request, once: claim the row, write
     every intent before the first POST, POST each stored body (a resubmission
-    reuses its request id, which the app deduplicates), attach each run."""
+    reuses its request id, which the app deduplicates), attach each run.
+
+    The request is marked here, before its first run exists, by the kind of session that
+    creates it, and in the specialist's own chat session each run is this process's from the
+    moment it is attached: a request created only in part is marked and owned all the same,
+    and the sweep never finds a run of it to name for a turn."""
     row = state.claim_pending_admission(key)
     if row is None:
         current = state.admission(key)
@@ -451,6 +459,9 @@ def submit(key: str, client) -> str:
         if current.status in ("submitted", "declined", "expired", "refused"):
             return copy_text.ADMISSION_ENDED.format(status=current.status)
         return copy_text.ADMISSION_BUSY
+    # the request is carried to its end the way it starts here: marked once, never moved
+    tree = session.in_tree()
+    state.set_request_tree(key, tree)
     by_digest = {a["spec_digest"]: a for a in (row.admissions or [])}
     bodies = []
     for spec, digest in zip(row.specs, row.digests):
@@ -479,12 +490,12 @@ def submit(key: str, client) -> str:
         except AppError:
             return copy_text.SUBMIT_PARTIAL.format(done=len(started), total=len(bodies))
         started.append(run_id)
+        if tree:
+            state.own(run_id)            # this process's from here on, with those before it
     state.finish_pending_admission(key, "submitted")
-    # the request is carried to its end the way it starts here: marked once, never moved
-    state.set_request_tree(key, session.in_tree())
     first = next((r for r in started if not state.is_terminal(r)), started[0])
     continuation.take(first)
-    if session.in_tree():
+    if tree:
         state.own(first)                 # every run of the request is this process's
     _cursor.setdefault(first, 0)
     # the operator's Start continues in a fresh turn whose task holds none of their words:
@@ -1477,6 +1488,29 @@ def _card_status(run_id: str, entry: dict, now: float) -> str | None:
     return state.card_delivery_status(card.group)
 
 
+def _retire_forgotten_card(run_id: str, entry: dict) -> None:
+    """Casa keeps a card's buttons in memory, so a card it delivered before it restarted takes
+    no tap, and Casa then answers `unknown` for its deposit. As a wait on a question begins,
+    Casa is asked once about the question's open card when this plugin holds it delivered; a
+    card Casa has forgotten is retired as a withheld one is, and the wait says to post the
+    question again. When Casa cannot be asked, the card stays as it was."""
+    if entry["state"] != "waiting_approval":
+        return
+    card = state.open_card(run_id, time.time(), "question")
+    if card is None or state.card_question(card.group) != entry.get("pending_question"):
+        return
+    row = state.card_delivery(card.group)
+    if row is None or row.status != "delivered":
+        return
+    try:
+        status = casa_broker.delivery_status(row.reference)
+    except casa_broker.BrokerFailed as exc:
+        log.warning("card not asked about: %s", exc.code.split(":", 1)[0])
+        return
+    if status == "unknown":
+        state.void_group(card.group, "withheld")
+
+
 def _own_first(run_id: str, binding: state.RunBinding, runs: dict[str, dict]) -> str | None:
     """The sentence for a run queued behind an earlier run of its own request that has not
     ended: nobody else will carry that one on."""
@@ -1565,9 +1599,11 @@ def _wait_for_change(run_id: str, binding: state.RunBinding, client, runs: dict[
             if _closing(run_id, binding, runs, entry) not in (
                     None, copy_text.WAIT_AGAIN, copy_text.WAIT_QUEUED):
                 return
-        if deadline is not None and time.monotonic() + POLL_S > deadline:
+        left = None if deadline is None else deadline - time.monotonic()
+        if left is not None and left <= 0:
             return
-        tooling.pause(POLL_S)
+        # a wait shorter than one look still lasts its time
+        tooling.pause(POLL_S if left is None else min(POLL_S, left))
         read = False
 
 
@@ -1607,6 +1643,7 @@ def _wait_in_tree(run_id: str, binding: state.RunBinding, client, max_wait_s: in
     client.timeout_s = min(client.timeout_s, 5.0)
     runs = _active(client)
     if run_id in runs and not _answer_due(run_id):
+        _retire_forgotten_card(run_id, runs[run_id])
         _wait_for_change(run_id, binding, client, runs, max_wait_s)
     return "\n".join(_after_wait(run_id, binding, client))
 

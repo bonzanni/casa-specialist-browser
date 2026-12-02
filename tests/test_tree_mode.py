@@ -1,8 +1,9 @@
 """A request started from the specialist's own chat session (`CASA_SESSION_KIND=main`) is
-marked when its runs are posted. Such a request has no turn bound and no step bound, Casa is
-never asked to continue it, it is driven only from that kind of session, and it belongs to
-the plugin process that last passed the gate for one of its runs. A request started from any
-other session keeps the rules it has, and each kind refuses to drive the other's runs."""
+marked before its first run is created. Such a request has no turn bound and no step bound,
+Casa is never asked to continue it, it is driven only from that kind of session, and it
+belongs to the plugin process that last passed the gate for one of its runs. A request
+started from any other session keeps the rules it has, and each kind refuses to drive the
+other's runs."""
 from __future__ import annotations
 
 import json
@@ -19,6 +20,7 @@ import continuation
 import copy_text
 import state
 import tooling
+import tools_run
 from conftest import SERVER, admitted_run
 
 BIND_B = "casa-bind-" + "b" * 32
@@ -120,6 +122,87 @@ def test_start_runs_marks_the_request(env, monkeypatch):
     assert not state.run_in_tree(other) and not state.run_in_tree("nope")
     assert continuation._driven == other
     assert all(state.run_in_tree(run) for run in runs)        # the first request's stays
+
+
+def _between_creates(monkeypatch, then) -> None:
+    """`then()` runs once: after the first run of the next request was created, and before
+    its second is."""
+    real = tools_run._post_run
+    created: list[str] = []
+
+    def post(client, body):
+        if len(created) == 1:
+            then()
+        created.append(real(client, body))
+        return created[-1]
+    monkeypatch.setattr(tools_run, "_post_run", post)
+
+
+def _swept_from_outside(monkeypatch) -> dict:
+    """One pass of Casa's sweep, two minutes on, in a process that serves no session."""
+    with monkeypatch.context() as outside:
+        outside.delenv("CASA_SESSION_KIND", raising=False)
+        return continuation.sweep_answer(time.time() + continuation.STALE_S + 10)
+
+
+def test_a_request_is_marked_and_owned_before_its_second_run(env, monkeypatch):
+    """Casa's sweep passes while a request of two runs is half created, and the app has
+    already started the first: the request is marked and that run owned, so the sweep names
+    nothing of it for a turn of its own."""
+    _session(monkeypatch, True)
+    seen: dict = {}
+
+    def sweep() -> None:
+        (first,) = env.app.runs
+        env.app.set_state(first, "running")      # the app starts a run as soon as it has it
+        seen["marked"] = state.run_in_tree(first)
+        seen["owned"] = state.owner_alive(first)
+        seen["swept"] = _swept_from_outside(monkeypatch)
+    _between_creates(monkeypatch, sweep)
+    first, second = admitted_run(env, n=2)
+    assert seen == {"marked": True, "owned": True, "swept": {"runs": []}}
+    assert state.run_in_tree(second) and state.owner_alive(second)
+    assert _continues(env) == []
+
+
+def test_a_request_created_in_part_is_marked_and_owned(env, monkeypatch):
+    """The second run's create fails: the request is marked all the same and its first run
+    is this process's, so the helper that started it carries that run on and no turn is ever
+    asked for it."""
+    _session(monkeypatch, True)
+    env.app.fail_creates = {2}
+    text = env.ok("start_runs", runs=[
+        {"mode": "account", "sites": [{"site_id": "s1", "access": "account"}],
+         "task_kind": "invoice", "task_text": f"Download invoice {i}.",
+         "result_expectation": "A PDF."} for i in range(2)])
+    assert text == copy_text.SUBMIT_PARTIAL.format(done=1, total=2)
+    (first,) = env.app.runs
+    key = state.run_binding(first).request_group
+    assert state.run_in_tree(first) and state.ref_in_tree(f"request:{key}")
+    assert state.owner_alive(first) and [row[1] for row in _leases()] == [os.getpid()]
+    env.app.set_state(first, "running")
+    assert _swept_from_outside(monkeypatch) == {"runs": []}
+    observed = env.ok("run_observe", run_id=first)
+    assert observed != copy_text.DRIVEN_BY_TURNS and "Invoices" in observed
+    assert _continues(env) == []
+
+
+def test_outside_that_session_a_request_is_never_marked(env, monkeypatch):
+    _session(monkeypatch, False)
+    monkeypatch.setattr(continuation, "_driven", None)
+    seen: dict = {}
+
+    def look() -> None:
+        (first,) = env.app.runs
+        seen["marked"] = state.run_in_tree(first) or bool(state.tree_requests())
+        seen["leases"] = _leases()
+    _between_creates(monkeypatch, look)
+    first, second = admitted_run(env, n=2)
+    assert seen == {"marked": False, "leases": []}
+    assert not state.tree_requests()
+    assert not state.run_in_tree(first) and not state.run_in_tree(second)
+    # the turn's lease on the run it drives, written when every run exists, as it was
+    assert [row[0] for row in _leases()] == [first] and continuation._driven == first
 
 
 def test_the_mark_is_added_to_a_database_made_before_it(plugin_data):

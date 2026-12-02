@@ -253,6 +253,64 @@ def test_a_withheld_card_is_not_waited_on(tree, pipe, monkeypatch):
                      copy_text.POST_CARD_FIRST]
 
 
+STATUS_ROUTE = "/internal/broker/delivery-status"
+
+
+def _asked_about(env, reference: str) -> int:
+    """How often Casa was asked what became of the deposit."""
+    return len([body for path, body in env.casa.calls
+                if path == STATUS_ROUTE and body.get("reference") == reference])
+
+
+def test_a_card_casa_has_forgotten_is_posted_again(tree, pipe):
+    """Casa keeps a card's buttons in memory: once it has restarted, a card it had delivered
+    takes no tap, and it answers `unknown` for it. A wait that begins on such a card asks,
+    once, and says to post the question again; the operator gets a new card."""
+    run, qid, _ = with_card(tree)
+    assert tree.ok("run_wait", run_id=run, max_wait_s=1).split("\n")[-1] == copy_text.WAIT_AGAIN
+    (old,) = state.question_cards(run, qid)
+    reference = state.card_delivery(old.group).reference
+    assert state.card_delivery_status(old.group) == "delivered"
+
+    # Casa still has it: the wait asks once and goes on as it did
+    tree.casa.calls.clear()
+    started = time.monotonic()
+    lines = tree.ok("run_wait", run_id=run, max_wait_s=1).split("\n")
+    assert 0.8 <= time.monotonic() - started < 2.5
+    assert lines == [f"Run {run}: waiting_approval.", *TASK,
+                     copy_text.TREE_FORM["QUESTION_OPEN"], copy_text.WAIT_AGAIN]
+    assert _asked_about(tree, reference) == 1
+
+    # Casa cannot be asked: the card stays as it was
+    tree.casa.overrides[STATUS_ROUTE] = (500, "boom")
+    assert tree.ok("run_wait", run_id=run, max_wait_s=1).split("\n") == lines
+    del tree.casa.overrides[STATUS_ROUTE]
+    assert state.open_card(run, time.time(), "question").group == old.group
+
+    # Casa has restarted
+    tree.casa.delivery[reference] = {"status": "unknown", "repeat": False}
+    tree.casa.calls.clear()
+    started = time.monotonic()
+    lines = tree.ok("run_wait", run_id=run, max_wait_s=30).split("\n")
+    assert time.monotonic() - started < 1
+    assert lines == [f"Run {run}: waiting_approval.", *TASK, copy_text.QUESTION_WITHHELD,
+                     copy_text.POST_CARD_FIRST]
+    assert _asked_about(tree, reference) == 1
+    assert state.open_card(run, time.time(), "question") is None
+    assert tree.app.answers == [] and tree.app.runs[run]["pending_question"] == qid
+
+    out = json.loads(tree.ok("post_question", run_id=run))
+    assert out["card"] and out["card"] != reference
+    tree.casa.deliver(out["card"])
+    assert len([d for d in tree.casa.posted if d["slot"] == "card"]) == 2
+    srv = pipe()
+    waiting = srv.ask("run_wait", run_id=run, max_wait_s=1)
+    assert srv.waits(waiting, 0.5)               # the new card is waited on
+    receipt = tap(tree, tree.card(), NOT_NOW)
+    assert srv.text(waiting).split("\n")[:2] == [answer_line("Not now", receipt),
+                                                 f"Run {run}: running."]
+
+
 def test_a_live_link_that_did_not_arrive(tree, live_page):
     run = _live_asked(tree, "withheld")
     unsent = ("The live-view button did not reach the operator, and it cannot be sent again "
@@ -498,6 +556,23 @@ def test_without_a_progress_token_it_answers_within_max_wait(tree):
     assert lines[0] == f"Run {run}: waiting_approval." and lines[-1] == copy_text.WAIT_AGAIN
     assert copy_text.WAIT_AGAIN == ("The run waits for the operator. Call run_wait again: it "
                                     "returns when they have acted.")
+
+
+def test_a_wait_shorter_than_one_look_still_waits(tree, monkeypatch):
+    """A wait as long as the time between two looks at the app lasts its `max_wait_s`: it
+    does not return at once, call after call."""
+    monkeypatch.setattr(tools_run, "POLL_S", 2.0)
+    (run,) = admitted_run(tree)
+    tree.app.set_state(run, "running")
+    started = time.monotonic()
+    lines = tree.ok("run_wait", run_id=run, max_wait_s=2).split("\n")
+    assert 1.9 <= time.monotonic() - started < 4
+    assert lines == [f"Run {run}: running.", *TASK]
+    # and a question the operator has, with a caller that cannot be told the call is alive
+    run, _, _ = with_card(tree)
+    started = time.monotonic()
+    assert tree.ok("run_wait", run_id=run, max_wait_s=1).split("\n")[-1] == copy_text.WAIT_AGAIN
+    assert 0.9 <= time.monotonic() - started < 3
 
 
 def test_outside_a_tree_nothing_changed(env):

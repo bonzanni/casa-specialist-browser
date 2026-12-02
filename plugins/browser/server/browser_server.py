@@ -171,8 +171,9 @@ def _serve_calls_on_threads() -> None:
     """The loop of the specialist's own chat session. Each `tools/call` runs on a daemon
     thread of its own, under `tooling.LOCK`; every other method is answered here, on the
     reading thread. A `notifications/cancelled` ends the call it names at that call's next
-    wait, with no response. When stdin ends, the calls that are at work are waited for; a
-    call inside `tooling.pause` is not (it may wait for an hour)."""
+    wait, with no response; a call still waiting for its turn then never starts. When stdin
+    ends, the calls that are at work are waited for; a call inside `tooling.pause` is not
+    (it may wait for an hour)."""
     out = sys.stdout
     writing = threading.Lock()
     #: request id -> the event that cancels its call, while the call is open
@@ -208,6 +209,9 @@ def _serve_calls_on_threads() -> None:
         tooling.bind(cancel, progress_on(token) if token is not None else None)
         try:
             with tooling.LOCK:
+                if cancel.is_set():
+                    # let go of while it waited for its turn: nothing of it runs
+                    raise tooling.Cancelled()
                 resp = handle(req)
         except tooling.Cancelled:
             pass                                # the caller has let go: nothing is answered

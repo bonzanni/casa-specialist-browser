@@ -225,6 +225,52 @@ def test_a_cancelled_call_ends_and_writes_no_response(rig):
     assert srv.ids() == [2]
 
 
+def test_a_call_cancelled_while_it_waits_its_turn_does_nothing(tree, rig):
+    """A call that is let go of before the call ahead of it has ended never starts: nothing
+    of it runs, the app and Casa hear nothing, and no response with its id is written."""
+    (run,) = admitted_run(tree)
+    busy, free, ran = threading.Event(), threading.Event(), []
+
+    def hold_the_lock(args: dict) -> str:
+        busy.set()
+        free.wait(10)                    # at work, not waiting: no other call runs meanwhile
+        return "done"
+
+    def mark(args: dict) -> str:
+        ran.append(threading.current_thread())
+        return "ran"
+
+    rig.tool("_hold_the_lock", hold_the_lock)
+    rig.tool("_mark", mark)
+    srv = rig.start()
+    srv.call(1, "_hold_the_lock")
+    assert busy.wait(5)
+    tree.app.calls.clear()
+    tree.casa.calls.clear()
+    srv.call(2, "_mark")
+    srv.call(3, "run_cancel", run_id=run)
+    srv.call(4, "start_runs", runs=[{
+        "mode": "account", "sites": [{"site_id": "s1", "access": "account"}],
+        "task_kind": "invoice", "task_text": "Download the invoice.",
+        "result_expectation": "A PDF."}])
+    srv.call(5, "_nope")                 # no such tool: answered, when it is not cancelled
+    for rid in (2, 3, 4, 5):
+        srv.send({"jsonrpc": "2.0", "method": CANCEL, "params": {"requestId": rid}})
+    srv.send({"jsonrpc": "2.0", "id": 6, "method": "tools/list"})
+    srv.answer(6)                        # the server has read every cancel, the lock still held
+    assert srv.ids() == [6] and not ran
+    free.set()
+    assert text_of(srv.answer(1)) == "done"
+    srv.call(7, "_mark")                 # the server goes on serving
+    assert text_of(srv.answer(7)) == "ran"
+    srv.close()
+    srv.rest()                           # every call has ended
+    assert len(ran) == 1
+    assert [(c.method, c.path) for c in tree.app.calls] == [] and tree.casa.calls == []
+    assert tree.app.runs[run]["state"] == "queued" and len(tree.app.runs) == 1
+    assert sorted(srv.ids()) == [1, 6, 7]
+
+
 def test_a_cancelled_wait_tells_the_caller_nothing():
     """The caller has let go of a cancelled request: no progress line is sent for it."""
     told: list[int] = []
