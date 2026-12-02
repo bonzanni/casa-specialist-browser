@@ -29,6 +29,7 @@ import copy_text
 import deliveries
 import files
 import pairing
+import session
 import state
 import tooling
 import wire
@@ -212,7 +213,7 @@ _SIGN_IN_REFUSALS = {"not_configured": copy_text.SIGN_IN_NOT_CONFIGURED,
       "page on the public web: Casa Browser sends the operator one card (the page's picture, "
       "its address as the browser shows it, a fitting 1Password item if exactly one fits) and "
       "their Yes saves the site and signs in. site_name is the site's everyday name, a label "
-      "only. End your turn after it.",
+      "only. Its result says what to do next.",
       obj(run_id=ID, site_name=text(60)), slot=CARD_SLOT)
 def ask_sign_in(args: dict, delivery) -> str:
     run_id = args["run_id"]
@@ -241,8 +242,14 @@ def ask_sign_in(args: dict, delivery) -> str:
 def handed_over(binding) -> str:
     """How the turn ends once the operator has the hand-over (the model sees this only
     on Casa's proof of delivery: a withheld post replaces the result)."""
-    return (copy_text.HANDED_OVER_SILENT if binding.requester_kind == "operator_resident"
-            else copy_text.HANDED_OVER_LINE)
+    return copy_text.say("HANDED_OVER_SILENT" if binding.requester_kind == "operator_resident"
+                         else "HANDED_OVER_LINE")
+
+
+def _answer_sent(binding) -> str:
+    """How show_sources' result ends once the answer is out: in the specialist's own chat
+    session nothing is waited for (`ANSWER_SENT`); elsewhere as a hand-over ends."""
+    return copy_text.say("ANSWER_SENT") if session.in_tree() else handed_over(binding)
 
 
 # -- the tap tools -----------------------------------------------------------------------
@@ -441,7 +448,9 @@ def _apply_owned(ans: state.AnswerTap, client) -> str | None:
 def resume_answers(run_id: str) -> None:
     """Every answer of the run left `in_progress` is posted again with its exact body (plugin
     code, no model; `_prelude`), by whichever process holds its claim; each one
-    settled is noted on the current result."""
+    settled is noted on the current result. In the specialist's own chat session nothing is
+    noted: there a result opens with what the operator answered, written in one place
+    (`answers.head`)."""
     pending = state.answers_in_progress(run_id)
     if not pending:
         return
@@ -451,8 +460,10 @@ def resume_answers(run_id: str) -> None:
             receipt = _apply_owned(ans, client)
         except Exception:  # noqa: BLE001 — retried at the next call
             receipt = None
+        if session.in_tree():
+            continue
         if receipt is None:
-            tooling.note(copy_text.ANSWER_IN_PROGRESS)
+            tooling.note(copy_text.say("ANSWER_IN_PROGRESS"))
         else:
             tooling.note(copy_text.ANSWER_APPLIED.format(receipt=receipt))
 
@@ -475,7 +486,10 @@ def _applied_receipt(ans: state.AnswerTap) -> str:
     if ans.receipt is not None:
         return ans.receipt                      # the first answer's receipt, nothing again
     run_id = ans.payload["run_id"]
-    state.take_lease(run_id)                    # the sweep leaves the run to this tap
+    if not state.run_in_tree(run_id):
+        # the sweep leaves the run to this tap. A marked run keeps its owner: this process
+        # lives for the seconds the tap takes
+        state.take_lease(run_id)
     try:
         receipt = _apply_owned(ans, compatible_client())
     except AppError:
@@ -611,7 +625,7 @@ def _live_url() -> str | None:
       "login needs a person) or assist. reason is one short sentence "
       "of what the operator does there, in everyday words (\"Set the pickup time to 19:30.\"); never "
       "mention Done, the message says it. This message is the whole hand-over: send no "
-      "progress line before it. End your turn after it.",
+      "progress line before it. Its result says what to do next.",
       obj(run_id=ID, purpose=enum("login", "assist"), reason=text(200)), slot="live")
 def request_live_view(args: dict, delivery) -> str:
     run_id = args["run_id"]
@@ -662,8 +676,10 @@ def _report(client, binding, file_id: str, delivery_id: str, outcome: str) -> No
                     "outcome": outcome}, control=True)
 
 
-@tool("deliver_file", "Send one of the run's files to the operator in Telegram (when the "
-      "requester is the operator's assistant).",
+@tool("deliver_file", "Send one of the run's files to the operator in Telegram, when the "
+      "result is for the operator. A colleague's file goes through handoff_files: always in "
+      "your own chat session, elsewhere only when the request came directly from that "
+      "colleague. When whoever a file is for cannot receive it, say so in your result.",
       obj(run_id=ID, file_id=ID, caption=text(200, 0)), slot="file")
 def deliver_file(args: dict, delivery) -> str:
     run_id, file_id = args["run_id"], args["file_id"]
@@ -700,7 +716,9 @@ def handoff_files(args: dict) -> str:
     run_id = args["run_id"]
     _file_of_run(run_id, args["file_ids"])
     binding, client = _prelude(run_id)
-    if binding.requester_kind != "specialist":
+    # in the specialist's own chat session the task says who the files are for, and this tool
+    # is the one for a colleague
+    if binding.requester_kind != "specialist" and not session.in_tree():
         return copy_text.FILE_FOR_OPERATOR
     done = []
     for fid in args["file_ids"]:
@@ -779,22 +797,22 @@ def _finish_answered(binding, client, run_id: str, finish: dict, ended: bool, n:
     confirmed, or one the app would not finish, is left to run_finish, and the sweep's retry
     finishes it if no call does."""
     if ended:
-        return copy_text.SOURCES_PREPARED.format(n=n, ending=handed_over(binding))
+        return copy_text.SOURCES_PREPARED.format(n=n, ending=_answer_sent(binding))
     files = [d.file_id for d in state.run_file_deliveries(run_id)]
     if unresolved_files(run_id) or undelivered(run_id, files):
-        return copy_text.SOURCES_PREPARED.format(n=n, ending=copy_text.SOURCES_FINISH)
+        return copy_text.SOURCES_PREPARED.format(n=n, ending=copy_text.say("SOURCES_FINISH"))
     client.bounded = False
     try:
         after = close_run(client, binding, run_id, "finish", finish)
     except (AppError, Refused):
-        return copy_text.SOURCES_PREPARED.format(n=n, ending=copy_text.SOURCES_FINISH)
+        return copy_text.SOURCES_PREPARED.format(n=n, ending=copy_text.say("SOURCES_FINISH"))
     return copy_text.SOURCES_FINISHED.format(n=n, status=finish["expectation_status"],
-                                             after=after, ending=handed_over(binding))
+                                             after=after, ending=_answer_sent(binding))
 
 
 @tool("show_sources", "Send the operator your answer to an open-web question with its sources "
-      "beneath it, as one message, and finish the run (when the requester is the operator's "
-      "assistant): answer is exactly what you would have replied; source_ids are 1-8 source ids "
+      "beneath it, as one message, and finish the run, when the result is for the operator: "
+      "answer is exactly what you would have replied; source_ids are 1-8 source ids "
       "from observations or run_fetch, in the order you rely on them; expectation_status as for run_finish.",
       obj(run_id=ID, answer=text(MAX_ANSWER),
           source_ids={"type": "array", "items": ID, "minItems": 1, "maxItems": 8},
@@ -813,7 +831,7 @@ def show_sources(args: dict, delivery) -> str:
     if binding.requester_kind == "specialist":
         return copy_text.SOURCES_FOR_SPECIALIST
     if state.answer_of(run_id) is not None:     # v0.1.27: an answer is never sent twice
-        return copy_text.SOURCES_ALREADY
+        return copy_text.say("SOURCES_ALREADY")
     answer = _answer_text(args["answer"])
     recorded = {s["source_id"]: s for s in wire.parse_sources(client.request(
         "GET", f"/v1/control/runs/{run_id}/sources", control=True))}

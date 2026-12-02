@@ -133,6 +133,8 @@ class FakeApp:
         #: ordinals (1-based) of POST /v1/runs to answer 500 before any effect
         self.fail_creates: set[int] = set()
         self.create_count = 0
+        #: create replies to lose in transport AFTER the run was created
+        self.lose_create_replies = 0
         # -- the action gate --------------------------------------------------
         #: a judged search is a signed-in address: its verdict's `done` carries no observation
         self.search_is_signed_in_address = False
@@ -370,6 +372,9 @@ class FakeApp:
                              "pending_question": None,
                              "finish": None, "cancel": None}
         self.events[run_id] = []
+        if self.lose_create_replies > 0:
+            self.lose_create_replies -= 1
+            request.transport.close()          # the run exists; its reply is lost in transport
         return web.json_response({"run_id": run_id, "state": born})
 
     async def list_runs(self, request):

@@ -19,7 +19,7 @@ mission: Fetch, read, download and fill in what the task asks for on the operato
 enabled: true
 model: {source: fixed, value: opus}
 tools:
-  allowed: [WebSearch, mcp__casa-framework__query_engager]
+  allowed: [WebSearch]
   disallowed: [Bash, Write, Edit, Read, Glob, Grep, WebFetch, NotebookEdit, Agent, Task]
   permission_mode: dontAsk
   max_turns: 500
@@ -52,7 +52,7 @@ doctrine_file: doctrine.md
 """
 
 SECTIONS = ["Start", "Which run", "A site that is not set up", "Starting", "Driving",
-            "The check and its questions", "One run per turn", "Progress", "Results",
+            "The check and its questions", "One run at a time", "Progress", "Results",
             "Between agents first", "The operator's words about logins",
             "Follow-ups", "Pairing", "How a continuation turn ends"]
 
@@ -144,7 +144,7 @@ def test_doctrine_sections():
     tools = set(tooling.TOOLS)
     unknown = {n for n in named if n not in tools
                and n not in ("expectation_status", "plan", "mismatch", "to_pad", "rows",
-                             "text_from", *EVENT_KINDS)}
+                             "text_from", "send_message", *EVENT_KINDS)}
     assert unknown == set(), unknown
     for job in ("start_job", "job_status", "cancel_job", "schedule_job"):
         assert job not in text
@@ -178,8 +178,9 @@ def test_doctrine_follows_the_built_app():
 
 def test_continuation_silence_doctrine():
     secs = _sections()
-    eight, fifteen = secs["7"], secs["14"]
-    assert "section 14" in eight
+    fifteen = secs["14"]
+    assert fifteen.strip().startswith("This section applies only when a result of `continue_run` "
+                                      "names the silence marker.")
     assert "Continue browsing run" in fifteen and "`continue_run`" in fifteen
     assert "silence marker" in fifteen and "empty answer is not allowed" in fifteen
     for kind in ("result", "question", "failure"):
@@ -251,6 +252,7 @@ print(json.dumps({{s: p.system_prompt for s, p in out.items()}}))
     assert "Call `browser_status` first." in text
     assert "press the button with `run_act`" in text
     assert "## 14. How a continuation turn ends" in text
+    assert "## Where you are working" in text
     assert "by voice" not in text and "from a webhook" not in text
     for surface, said in (("voice", "by voice"), ("restricted_webhook", "from a webhook")):
         assert "You are Fido, the household's web runner." in doctrines[surface], surface
@@ -294,7 +296,7 @@ def test_a_run_that_cannot_go_on_is_told_in_plain_words():
     end is said as what could not be done or confirmed, never as the run's status."""
     text = DOCTRINE.read_text("utf-8")
     para = text[text.index("A real obstacle is one"):]
-    para = para[:para.index("When `run_wait`")]
+    para = para[:para.index("When a result tells you to end your turn, end it")]
     assert "`run_finish` (mismatch)" in para
     assert "say plainly what you could not do or confirm" in para
     assert "never that the run was finished, closed or a mismatch" in para
@@ -333,8 +335,10 @@ def test_an_answer_for_the_operators_assistant_is_written_to_them():
     posted to the operator verbatim. One rule: a request from their assistant is theirs, and the
     answer is written to them, in the second person, never a line meant for the assistant."""
     para = next(v for v in _sections().values() if "write it to them, as you" in v)
-    assert "a request from the operator's assistant is theirs" in para
-    assert "Casa posts your answer to them as you write it" in para
+    assert ("What you write for the operator, whether you post it yourself or Fido passes it "
+            "on, is the answer itself") in para
+    assert "a request from the operator's assistant is theirs" not in para
+    assert "Casa posts your answer to them as you write it" not in para
     assert "never a line meant for the assistant" in para
     assert "(tool results name them so; say it to them)" in para
     assert para.count("speak to them as you") == 0      # one rule, not two
@@ -345,7 +349,8 @@ def test_the_answer_is_handed_back_like_a_colleague_would():
     his own voice, as a colleague hands back a piece of work, with no account of his steps and
     no word for Casa's workings; the text register says the same."""
     para = next(v for v in _sections().values() if "write it to them, as you" in v)
-    assert ("What you post is the answer itself, in your own voice, the way a colleague hands "
+    assert ("What you write for the operator, whether you post it yourself or Fido passes it "
+            "on, is the answer itself, in your own voice, the way a colleague hands "
             "back a piece of work: what you found or did, not the steps you took to get there, "
             "and never Casa's own workings such as notes, records, relays or ids.") in para
     role = yaml.safe_load(EXACT_ROLE)
@@ -490,7 +495,8 @@ def test_the_doctrine_says_the_long_task_rules():
     unsure item is named plainly, and a task finishes by comparing what the site holds with the
     approved plan. The old rule that a turn has a set number of steps is gone."""
     five, seven = _sections()["5"], _sections()["7"]
-    for said in ("A turn's end loses nothing: this request is one conversation",
+    for said in ("A long task loses nothing when a turn ends or your context is summarised: "
+                 "carry on from the page and your notes.",
                  "`run_read` for anything an observation cut",
                  "use `run_look` on both sides",
                  "Name an item you are unsure of plainly; never guess it.",
@@ -503,7 +509,7 @@ def test_the_doctrine_says_the_long_task_rules():
                  "say which."):
         assert five.count(said) == 1, said
     assert "a set number of steps" not in DOCTRINE.read_text("utf-8")
-    assert "tells you to end your turn, end it." in seven
+    assert "When a result tells you to end your turn, end it as that result says." in seven
 
 
 def test_the_operator_sees_the_sources_once():
@@ -512,16 +518,18 @@ def test_the_operator_sees_the_sources_once():
     reply; a specialist's answer carries them as text. The show_sources call finishes the run
     itself, so no continuation answers again."""
     para = next(v for v in _sections().values() if "write it to them, as you" in v)
-    assert para.count("its sources, which the operator sees once, under the answer: when the requester is "
-                      "the operator's assistant, send the whole answer with them in one "
+    assert para.count("its sources, which the operator sees once, under the answer: when the answer is "
+                      "for the operator, send the whole answer with them in one "
                       "`show_sources` call (its answer is exactly what you would have replied, "
                       "the sources numbered in the order you rely on them, and "
                       "`expectation_status` as for `run_finish`): Casa posts them to the operator as one "
                       "message, the links beneath the answer, and the call finishes the run; "
-                      "then end your turn as its result says, and never send that answer "
-                      "again.") == 1
-    assert para.count("When a specialist asked, list them in your reply, numbered, each by site "
-                      "and page title.") == 1
+                      "then do what its result says, and never send that answer again.") == 1
+    # the result may name the next run of the task: it is not an order to end
+    assert "then end your turn as its result says" not in para
+    assert para.count("When it is for a colleague, list them in your result, numbered, each by "
+                      "site and page title.") == 1
+    assert "When a specialist asked" not in para
     assert "also sent with `show_sources`" not in para
     assert "your reply does not list them again" not in para
     # an unconfirmed post may have landed (a TimedOut after Telegram took it), so
@@ -558,12 +566,14 @@ def test_a_reply_speaks_of_their_task_not_the_run():
                       "\"the link list had already stopped, 41 of its 52 links read, before I could cancel it\".") == 1
 
 
-def test_a_stop_they_made_ends_the_turn_silent():
-    """Every call on a request the operator stopped answers STOPPED; section 7 says to
-    end the turn with the silence marker alone (the tool result says so too)."""
+def test_a_stop_they_made_is_done_as_its_result_says():
+    """Every call on a request the operator stopped answers STOPPED; section 7 says to do
+    what that result says and nothing more (outside the specialist's own chat session the
+    result says to end the turn with the silence marker alone)."""
     seven = _sections()["7"]
-    assert seven.count("When a result says the operator stopped the browsing, end your turn with exactly "
-                       "the silence marker.") == 1
+    assert seven.count("When a result says the operator stopped the browsing, do what it says and "
+                       "nothing more.") == 1
+    assert "end your turn with exactly the silence marker" not in seven
     import copy_text
     assert copy_text.STOPPED.endswith("your whole answer is exactly <silent/> and nothing else, "
                                       "in a first turn too.")
@@ -591,16 +601,64 @@ def test_a_pairing_is_answered_with_its_sentence_alone():
 
 def test_a_first_turn_says_what_is_happening_now():
     """Not "The browser is still starting up; I'm waiting for it to open CNN." when no result
-    reported a wait. A first turn says in plain words what is happening, and names a wait only
-    when a result says what the run waits for."""
+    reported a wait. Outside the specialist's own chat session several results that end a
+    first turn do not say which line to end with: a first turn says in plain words what is
+    happening, names a wait only when a result says what the run waits for, and never hides a
+    failure behind the silence marker. The rule is for a result that says to end the turn: a
+    result that says to call `run_wait` is not one, and the turn goes on."""
     seven = _sections()["7"]
-    rule = ("In a first (delegated) turn, unless a result says to end with the silence marker, "
+    rule = ("When a result tells you to end a first (delegated) turn and does not say with what, "
             "end with one line saying in plain words what is happening now (\"Opening CNN now.\", "
-            "\"Reading your payslip portal.\"), or, when a result says what the run waits for "
-            "(the operator's answer, a code), that; never claim a wait, a delay or a start-up that no result "
-            "reported.")
+            "\"Reading your payslip portal.\"), or what that result says the run waits for "
+            "(the operator's answer, a code); never claim a wait, a delay or a start-up that "
+            "no result reported, and never use the silence marker to hide a failure.")
     assert seven.count(rule) == 1
+    assert ("When a result tells you to end your turn, end it as that result says. " + rule) in seven
     assert "end with one line saying what the run waits for, unless" not in seven
+    assert "In a first (delegated) turn, unless a result says" not in seven
+
+
+def test_a_task_of_several_runs_is_carried_through():
+    """One run is driven at a time, and a result that names the next run of the task is
+    followed: neither "one run" nor a posted answer ends a task that has a run left."""
+    seven = _sections()["7"]
+    assert seven.strip().startswith(
+        "Drive one run at a time, and what the task asks is yours to carry through: when a "
+        "result names the next run of your task, carry that one on too. Stop working on a run "
+        "only when it is done or truly blocked, or when a result tells you to end your turn.")
+    assert "A turn drives one run" not in DOCTRINE.read_text("utf-8")
+
+
+def test_a_code_that_comes_back_is_entered_as_its_result_says():
+    """The one who enters a sign-in code may be the one carrying the run on: the result of
+    `run_login_code` says what to do, and only a code passed on to another turn is answered
+    with that one line. The Fido the operator talks to enters no code for a helper's run: it
+    resumes the helper with it, so one of the two enters it and not both."""
+    five = _sections()["5"]
+    assert five.count("When a message brings back a sign-in code for a run (its run, request and "
+                      "code), call `run_login_code` with exactly those and do what its result "
+                      "says; when it only says the code was passed on, reply with that one "
+                      "line. When you are the one Fido the operator talks to and the code is "
+                      "for a helper of yours, resume that helper with the code instead. Never "
+                      "repeat a code in a reply.") == 1
+    assert "reply with the one line its result gives" not in five
+
+
+def test_a_chosen_option_comes_with_the_answer():
+    six = _sections()["6"]
+    assert six.count("A chosen option arrives with their answer: select it on the page, and the "
+                     "submit is asked again.") == 1
+    assert "arrives in the continuation" not in six
+
+
+def test_a_confirmation_picture_goes_only_to_the_operator():
+    """A task whose result is for a colleague sends the operator no file: the picture of a
+    confirmation page is sent only when the result is for the operator."""
+    nine = _sections()["9"]
+    assert nine.count("When it shows an outcome worth seeing (an order or booking confirmation) "
+                      "and the result is for the operator, send it with `show_screenshot`; its "
+                      "caption says only what the picture is (\"The order confirmation\"), never "
+                      "the outcome.") == 1
 
 
 def test_an_answer_read_on_the_page_is_stated_plainly():
@@ -627,3 +685,48 @@ def test_fido_clears_banners_fills_freely_and_keeps_going():
     assert "Copy a list from its source text; never retype it from memory" in text
     # a sign-in that sent nothing because the page moved is tried again before any live view
     assert "clear the page (a banner, a pop-up) and observe again" in text
+
+
+def _outside_where_you_are_working() -> str:
+    text = DOCTRINE.read_text("utf-8")
+    start = text.index("## Where you are working")
+    end = text.index("## 1. Start")
+    return text[:start] + text[end:]
+
+
+def test_where_you_are_working_speaks_to_each_reader():
+    """The doctrine is read by the Fido the operator talks to, by a helper doing one piece of
+    Fido's work and by a turn that is neither: one section says what each does, and that a
+    result says what to do next."""
+    text = DOCTRINE.read_text("utf-8")
+    section = text[text.index("## Where you are working"):text.index("## 1. Start")]
+    assert section.count("A result of your tools always says what to do next: when it says to "
+                         "call `run_wait`, the run is waiting for the operator and you wait with "
+                         "it; when it says to end your turn, end it. Never end a turn, and never "
+                         "go quiet, on your own reading of the page.") == 1
+    assert "When you are the one Fido the operator talks to (your rules below say so)" in section
+    assert ("When you are doing one piece of Fido's work in the background (your rules below "
+            "say so), the task you were given is the request.") in section
+    assert "One request, one helper" in section
+
+
+def test_the_doctrine_never_orders_a_turns_end_by_itself():
+    """What to do after a tool call is said by that call's result: outside the section that
+    says so, every sentence that says to end the turn names the result that tells it to."""
+    sentences = re.split(r"(?<=[.!?])\s+", _outside_where_you_are_working())
+    ordering = [s for s in sentences if re.search(r"(?i)end (your|the|a) turn", s)]
+    assert ordering, "the doctrine still says to end a turn when a result says so"
+    for sentence in ordering:
+        assert "result" in sentence, sentence
+
+
+def test_the_role_no_longer_declares_query_engager():
+    role = yaml.safe_load(ROLE.read_text("utf-8"))
+    assert role["tools"]["allowed"] == ["WebSearch"]
+    assert "query_engager" not in ROLE.read_text("utf-8")
+
+
+def test_the_doctrine_names_no_removed_tool():
+    text = DOCTRINE.read_text("utf-8")
+    for gone in ("hand_off", "query_engager", "emit_completion"):
+        assert gone not in text, gone

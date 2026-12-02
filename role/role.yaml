@@ -6,7 +6,7 @@ mission: Fetch, read, download and fill in what the task asks for on the operato
 enabled: true
 model: {source: fixed, value: opus}
 tools:
-  allowed: [WebSearch, mcp__casa-framework__query_engager]
+  allowed: [WebSearch]
   disallowed: [Bash, Write, Edit, Read, Glob, Grep, WebFetch, NotebookEdit, Agent, Task]
   permission_mode: dontAsk
   max_turns: 500

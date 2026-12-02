@@ -16,12 +16,15 @@ What it holds:
 * **run intents** — written before the `POST /v1/runs` that creates the run,
   then attached to the app's run id;
 * **admission requests** — one row per `start_runs` call, keyed by the
-  plugin's `request_key`, written before Casa is asked;
+  plugin's `request_key`, written before Casa is asked; its `tree` mark says
+  the request was started from the specialist's own chat session;
 * **stop seals** — one row per request the operator stopped, written
   before any network call; Fido's own code never drives, wakes or tells a sealed request;
 * **files** issued to a run; **driving leases** (the process driving a run);
   **deliveries** deposited with Casa and what Casa said became of them, with
-  one current attempt per (run, file); the **notice cursor**.
+  one current attempt per (run, file); the **notice cursor**;
+* for a marked request, since when each run has been found without its owner
+  process, and which runs were ended for that.
 
 No token, payload, binding or secret is ever logged. Standard library only.
 """
@@ -118,6 +121,8 @@ CREATE TABLE IF NOT EXISTS answered (run_id TEXT PRIMARY KEY, reference TEXT NOT
 CREATE TABLE IF NOT EXISTS notice_batches (
     key TEXT PRIMARY KEY, body TEXT NOT NULL, first_seq INTEGER NOT NULL,
     last_seq INTEGER NOT NULL, count INTEGER NOT NULL, delivered INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS ownerless (run_id TEXT PRIMARY KEY, since REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS owner_gone_ended (run_id TEXT PRIMARY KEY, at REAL NOT NULL);
 """
 
 #: columns added after the first schema, added in place to an older database
@@ -131,7 +136,9 @@ _ADDED_COLUMNS = (("deliveries", "deposited_at", "REAL NOT NULL DEFAULT 0"),
                   ("taps", "progress", "TEXT"), ("taps", "answer", "TEXT"),
                   ("taps", "receipt", "TEXT"), ("taps", "owner_pid", "INTEGER"),
                   ("taps", "owner_start", "TEXT"), ("taps", "owner_at", "REAL"),
-                  ("taps", "settled_at", "REAL"))
+                  ("taps", "settled_at", "REAL"),
+                  ("admissions", "tree", "INTEGER NOT NULL DEFAULT 0"),
+                  ("taps", "told", "INTEGER NOT NULL DEFAULT 0"))
 
 #: The schema's version is derived from its text, so any edit to the schema (a new table, a new
 #: added column) migrates an older database in place on its next connection. A hand-kept number can
@@ -161,6 +168,7 @@ class SettledAnswer(NamedTuple):
     payload: dict
     receipt: str
     settled_at: float | None        # None on a row settled before this was recorded
+    hash: str
 
 
 class CardGroup(NamedTuple):
@@ -463,17 +471,46 @@ def finish_answer(tap_hash: str, receipt: str, *, card_stays_open: bool = False)
     return receipt
 
 
+_SETTLED_COLS = "t.kind, t.payload, t.receipt, t.settled_at, t.hash"
+
+
+def _settled(row) -> SettledAnswer:
+    return SettledAnswer(row[0], json.loads(row[1]), row[2], row[3], row[4])
+
+
 def last_settled_answer(run_id: str) -> SettledAnswer | None:
     """The run's newest answer settled with a receipt (its `taps` row, by its card's order)."""
     con = _connect()
     try:
-        row = con.execute("SELECT t.kind, t.payload, t.receipt, t.settled_at "
+        row = con.execute(f"SELECT {_SETTLED_COLS} "
                           "FROM taps t JOIN cards c ON c.grp = t.grp WHERE c.run_id = ? "
                           "AND t.progress = 'done' ORDER BY c.seq DESC LIMIT 1",
                           (run_id,)).fetchone()
     finally:
         con.close()
-    return None if row is None else SettledAnswer(row[0], json.loads(row[1]), row[2], row[3])
+    return None if row is None else _settled(row)
+
+
+def untold_answers(run_id: str) -> list[SettledAnswer]:
+    """The run's answers that are settled and that no result has told yet, oldest first. An
+    answer is told in the specialist's own chat session only: elsewhere none is ever marked."""
+    con = _connect()
+    try:
+        rows = con.execute(f"SELECT {_SETTLED_COLS} "
+                           "FROM taps t JOIN cards c ON c.grp = t.grp WHERE c.run_id = ? "
+                           "AND t.progress = 'done' AND t.told = 0 "
+                           "ORDER BY t.settled_at, c.seq", (run_id,)).fetchall()
+    finally:
+        con.close()
+    return [_settled(r) for r in rows]
+
+
+def mark_answers_told(hashes: list[str]) -> None:
+    """A result that is being written tells these answers: none of them is told again."""
+    if not hashes:
+        return
+    with _tx() as con:
+        con.executemany("UPDATE taps SET told = 1 WHERE hash = ?", [(h,) for h in hashes])
 
 
 def answers_in_progress(run_id: str) -> list[AnswerTap]:
@@ -571,12 +608,13 @@ def card_question(group: str) -> str | None:
     return None if row is None else row[0]
 
 
-VOID_REASONS = ("superseded", "withheld", "undelivered")
+VOID_REASONS = ("superseded", "withheld", "undelivered", "forgotten")
 
 
 def void_group(group: str, reason: str = "superseded") -> None:
     """Every unused token of the card stops working: a newer question
-    superseded it, Casa withheld it, or it was never delivered."""
+    superseded it, Casa withheld it, it was never delivered, or Casa delivered it
+    and has since forgotten it (its buttons take no tap)."""
     if reason not in VOID_REASONS:
         raise ValueError("unknown void reason")
     with _tx() as con:
@@ -912,6 +950,55 @@ def finish_pending_admission(request_key: str, outcome: str) -> None:
                     (outcome, request_key))
 
 
+# -- a request driven in a tree ---------------------------------------------------------
+# A request started from the specialist's own chat session is marked when its runs are
+# posted, and the mark never moves: one process carries such a request to its end, with no
+# turn bound, and Casa is never asked to continue it. Every other request keeps mark 0.
+
+def set_request_tree(request_key: str, tree: bool) -> None:
+    with _tx() as con:
+        con.execute("UPDATE admissions SET tree = ? WHERE request_key = ?",
+                    (1 if tree else 0, request_key))
+
+
+def run_in_tree(run_id: str) -> bool:
+    """The run's request is marked; False for a run this plugin has no record of."""
+    con = _connect()
+    try:
+        row = con.execute("SELECT a.tree FROM intents i JOIN admissions a ON a.request_key = "
+                          "i.request_group WHERE i.run_id = ?", (run_id,)).fetchone()
+    finally:
+        con.close()
+    return bool(row and row[0])
+
+
+def tree_requests() -> set[str]:
+    """The keys of the marked requests."""
+    con = _connect()
+    try:
+        rows = con.execute("SELECT request_key FROM admissions WHERE tree = 1").fetchall()
+    finally:
+        con.close()
+    return {r[0] for r in rows}
+
+
+def ref_in_tree(run_ref: str) -> bool:
+    """A continuation reference (a run id, `request:`, `intent:` or `admission:`) that names
+    a marked request; False for one that names nothing."""
+    kind, _, rest = run_ref.partition(":")
+    where = {"request": "request_key = ?",
+             "intent": "request_key = (SELECT request_group FROM intents WHERE request_id = ?)",
+             "admission": "confirmation_id = ?"}.get(kind) if rest else None
+    if where is None:
+        return run_in_tree(run_ref)
+    con = _connect()
+    try:
+        row = con.execute(f"SELECT tree FROM admissions WHERE {where}", (rest,)).fetchone()
+    finally:
+        con.close()
+    return bool(row and row[0])
+
+
 # -- files ------------------------------------------------------------------------------
 
 class FileMeta(NamedTuple):
@@ -953,6 +1040,16 @@ def take_beat(run_id: str, now: float, min_gap_s: float) -> int | None:
         con.execute("INSERT OR REPLACE INTO beats (run_id, n, at) VALUES (?, ?, ?)",
                     (run_id, n, now))
         return n
+
+
+def last_beat(run_id: str) -> float | None:
+    """When the run's last progress line was taken, or None for a run with none."""
+    con = _connect()
+    try:
+        row = con.execute("SELECT at FROM beats WHERE run_id = ?", (run_id,)).fetchone()
+    finally:
+        con.close()
+    return None if row is None else row[0]
 
 
 def mark_reported(reference: str, outcome: str) -> None:
@@ -1016,6 +1113,83 @@ def take_lease(run_id: str) -> None:
     with _tx() as con:
         con.execute("INSERT OR REPLACE INTO leases (run_id, pid, start_time, taken_at) "
                     "VALUES (?, ?, ?, ?)", (run_id, pid, start, time.time()))
+
+
+def own(run_id: str) -> None:
+    """This process becomes the owner of the run's request: its lease (`take_lease`'s row) is
+    written for every run of that request that has not ended, and none of them counts as
+    without an owner any more (`clear_ownerless`)."""
+    pid = os.getpid()
+    start = _start_time(pid) or ""
+    with _tx() as con:
+        con.execute("INSERT OR REPLACE INTO leases (run_id, pid, start_time, taken_at) "
+                    "SELECT o.run_id, ?, ?, ? FROM intents i JOIN intents o "
+                    "ON o.request_group = i.request_group WHERE i.run_id = ? "
+                    "AND o.run_id IS NOT NULL AND o.terminal = 0",
+                    (pid, start, time.time(), run_id))
+        con.execute("DELETE FROM ownerless WHERE run_id IN (SELECT o.run_id FROM intents i "
+                    "JOIN intents o ON o.request_group = i.request_group WHERE i.run_id = ?)",
+                    (run_id,))
+
+
+def lease_written(run_id: str) -> float | None:
+    """When the run's lease was last written, or None for a run with none."""
+    con = _connect()
+    try:
+        row = con.execute("SELECT taken_at FROM leases WHERE run_id = ?", (run_id,)).fetchone()
+    finally:
+        con.close()
+    return None if row is None else row[0]
+
+
+def owner_alive(run_id: str) -> bool:
+    """True while the process that holds the run's lease is still running (same pid, same
+    start time), however old the lease is."""
+    con = _connect()
+    try:
+        row = con.execute("SELECT pid, start_time FROM leases WHERE run_id = ?",
+                          (run_id,)).fetchone()
+    finally:
+        con.close()
+    return row is not None and bool(row[1]) and _start_time(row[0]) == row[1]
+
+
+# -- a marked run whose owner is gone ------------------------------------------------------
+# The sweep records when it first finds a marked run without a living owner, and ends the run
+# once that has lasted long enough (`continuation.end_ownerless`). A new owner clears the
+# record (`own`), so the time counts from the pass that first misses the last owner.
+
+def ownerless_since(run_id: str, now: float) -> float:
+    """Since when the run has been found without its owner: `now`, recorded, the first time."""
+    with _tx() as con:
+        con.execute("INSERT OR IGNORE INTO ownerless (run_id, since) VALUES (?, ?)",
+                    (run_id, now))
+        return con.execute("SELECT since FROM ownerless WHERE run_id = ?",
+                           (run_id,)).fetchone()[0]
+
+
+def clear_ownerless(run_id: str) -> None:
+    with _tx() as con:
+        con.execute("DELETE FROM ownerless WHERE run_id = ?", (run_id,))
+
+
+def put_owner_gone_ended(run_id: str, at: float) -> None:
+    """The run was ended because its owner had been gone too long."""
+    with _tx() as con:
+        con.execute("INSERT OR IGNORE INTO owner_gone_ended (run_id, at) VALUES (?, ?)",
+                    (run_id, at))
+        con.execute("DELETE FROM ownerless WHERE run_id = ?", (run_id,))
+
+
+def owner_gone_ended(run_id: str) -> bool:
+    """Whether the run was ended for its owner's absence (known for a day after it was)."""
+    con = _connect()
+    try:
+        row = con.execute("SELECT 1 FROM owner_gone_ended WHERE run_id = ?",
+                          (run_id,)).fetchone()
+    finally:
+        con.close()
+    return row is not None
 
 
 # -- wakes and touches ------------------------------------------------------------
@@ -1639,6 +1813,8 @@ def ended_requests(since: float, limit: int, now: float | None = None) -> list[t
                         [(r[0], now) for r in rows])
         con.execute("DELETE FROM ended_named WHERE at < ?", (since,))
         con.execute("DELETE FROM app_ended WHERE at < ?", (since,))
+        con.execute("DELETE FROM owner_gone_ended WHERE at < ?", (since,))
+        con.execute("DELETE FROM ownerless WHERE since < ?", (since,))
     return [(r[0], r[1]) for r in rows]
 
 

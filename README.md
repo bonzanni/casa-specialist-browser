@@ -37,6 +37,8 @@ installs, and says plainly that the app is not answering.
   unavailable). Question cards and plan pages are sized by the limits Casa 0.376.0 applies to a
   Telegram rich message (up to 12,000 characters a message); an older Casa refuses a card
   or plan page longer than one 4,096-character Telegram message.
+- **Casa 0.391.0 or newer for waiting in place**; on an older Casa the specialist works as in
+  0.1.36.
 - **Casa Browser** (optional, separate app) speaking protocol version 1. A mismatch is reported
   as "Casa Browser needs updating" or "Fido needs updating" before any browsing. Reading a
   page's rows, plain reads of public pages, the line on a question that follows a lapsed Yes,

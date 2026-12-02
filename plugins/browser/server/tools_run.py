@@ -18,27 +18,50 @@ import collections
 import datetime
 import hashlib
 import json
+import logging
 import re
 import secrets
 import time
 import urllib.parse
 import uuid
 
+import answers
 import cards
 import casa_broker
 import continuation
 import copy_text
 import deliveries
 import judge
+import session
 import state
 import tooling
 import wire
 from app_client import AppError, compatible_client
 from tooling import ID, Refused, enum, ids, obj, text, tool
 
+log = logging.getLogger("browser.tools_run")
+
 TERMINAL = wire.TERMINAL_STATES
 WAITING = ("waiting_approval", "waiting_live", "live")
 POLL_S = 2.0
+#: In the specialist's own chat session: the states in which a run waits for the operator or
+#: for its turn. `run_wait` waits with such a run for as long as it takes
+HOLDING = ("queued", "waiting_approval", "waiting_live", "live")
+#: how long a wait that is about to return still waits for an answer that is being applied,
+#: and how often it looks
+ANSWER_SETTLE_S = 240.0
+SETTLE_POLL_S = 1.0
+#: a run of another request that holds the browser, with no call open for it and its lease
+#: last written this long ago, is handed back to whoever supervises (`WAIT_BLOCKED`)
+BLOCKER_QUIET_S = 660.0
+#: while Casa has not said what became of a question's card, a wait asks it this often
+DELIVERY_POLL_S = 10.0
+#: reads of the app that may fail one after the other before a wait ends with the failure
+READ_TRIES = 3
+#: a question whose card lapsed unanswered this recently is still waited on while the app lists
+#: it: the app lapses a question within its 30 s sweep of the hour, and its hour starts a little
+#: before the card's
+LAPSE_GRACE_S = 90.0
 EVENTS_SHOWN = 20
 SAFE_INT = 2 ** 53 - 1
 #: Casa's `run_admission` limits
@@ -277,7 +300,8 @@ def _driving() -> None:
     """A driving call (observe, act, search, wait, download) is refused with the wrap-up
     sentence once the turn has used its steps (`continuation.STEP_BOUND`, every call counted);
     finishing, files, sources and progress still run. Past the turn bound the prelude's
-    sentence ends the turn instead (no finishing there)."""
+    sentence ends the turn instead (no finishing there). Neither bound exists in the
+    specialist's own chat session; the loop catch (a run's calls over its whole life) does."""
     if continuation.check_turn_bound(None) is not None:
         return
     if tooling.run_calls > continuation.LOOP_BOUND:
@@ -315,7 +339,7 @@ def _app_note(step: dict, run_id: str, posting: bool) -> str | None:
     """The fixed sentence for an app-started judgement's outcome."""
     outcome = step["outcome"]
     if outcome == "asked":
-        return None if posting else copy_text.LOGIN_ASKED.format(run_id=run_id)
+        return None if posting else copy_text.say("LOGIN_ASKED").format(run_id=run_id)
     if outcome == "login_needed":
         return copy_text.LOGIN_NONE
     if outcome == "credential_saved":
@@ -327,7 +351,8 @@ def _app_note(step: dict, run_id: str, posting: bool) -> str | None:
 
 def _resume_answers(run_id: str) -> None:
     """An operator's answer left in progress (its reply was lost) is finished first, with its
-    identical body, by plugin code."""
+    identical body, by plugin code. What became of it is noted on the result, except in the
+    specialist's own chat session, where the result's first lines say it (`answers.head`)."""
     import tools_ops                  # (tools_ops imports this module)
     if state.answers_in_progress(run_id):
         state.touch_run(run_id)       # an operator's answer is something happening
@@ -344,10 +369,19 @@ def _run_state(client, run_id: str) -> str:
 
 
 def _queue_next(binding: state.RunBinding) -> str:
+    """The sentence on the request's next run, after asking for the turn that carries it on.
+    In the specialist's own chat session no turn is asked for a request started there (the
+    process already owns its every run): the next run is named, to carry on with. A request
+    whose own turns carry it on is still handed to a new turn from there (the operator's own
+    session cancelled a run of it), and its next run is named as theirs to carry on."""
     nxt = state.next_in_group(binding.request_group)
     if nxt is None:
         return ""
+    if session.in_tree() and state.ref_in_tree(nxt):
+        return copy_text.say("NEXT_QUEUED").format(run_id=nxt)
     continuation.queue(binding.binding_ref, nxt, "next_run")
+    if session.in_tree():
+        return copy_text.NEXT_BY_TURNS.format(run_id=nxt)
     return copy_text.NEXT_QUEUED
 
 
@@ -446,15 +480,22 @@ def submit(key: str, client) -> str:
         if state.request_stopped(key):
             # nothing more is created for a request the operator stopped (a POST that
             # slipped past this comes back cancelled from the app anyway)
-            raise Refused(copy_text.STOPPED)
+            raise Refused(copy_text.say("STOPPED"))
         try:
             run_id = _post_run(client, body)
         except AppError:
-            return copy_text.SUBMIT_PARTIAL.format(done=len(started), total=len(bodies))
+            # not all of it started: the request stays unmarked and is carried on by its own
+            # turns, whichever kind of session this is
+            return copy_text.say("SUBMIT_PARTIAL").format(done=len(started),
+                                                          total=len(bodies))
         started.append(run_id)
     state.finish_pending_admission(key, "submitted")
+    # the request is carried to its end the way it starts here: marked once, never moved
+    state.set_request_tree(key, session.in_tree())
     first = next((r for r in started if not state.is_terminal(r)), started[0])
     continuation.take(first)
+    if session.in_tree():
+        state.own(first)                 # every run of the request is this process's
     _cursor.setdefault(first, 0)
     # the operator's Start continues in a fresh turn whose task holds none of their words:
     # the run it drives is briefed here, as a continuation of a run is
@@ -487,11 +528,11 @@ RUN_ITEM = obj(["mode", "sites", "task_kind", "task_text", "result_expectation"]
 
 
 @tool("start_runs",
-      "Start one or more Casa Browser runs for this request in one call, so the operator "
-      "confirms them with one tap. Each run: mode (account for the operator's registered "
-      "sites, open_web for public reading), its sites, a short task kind, the exact task "
-      "and what a correct result looks like; an open_web run whose task gives an exact "
-      "https address also takes it as start_url, and opens there.",
+      "Start one or more Casa Browser runs for this request in one call. Each run: mode "
+      "(account for the operator's registered sites, open_web for public reading), its "
+      "sites, a short task kind, the exact task and what a correct result looks like; an "
+      "open_web run whose task gives an exact https address also takes it as start_url, and "
+      "opens there.",
       obj(runs={"type": "array", "minItems": 1, "maxItems": 8, "items": RUN_ITEM}))
 def start_runs(args: dict) -> str:
     bound = continuation.check_turn_bound(None)
@@ -594,29 +635,36 @@ def card_notes(run_id: str, entry: dict | None, now: float) -> list[str]:
 def question_notes(run_id: str, question_id: str, now: float) -> list[str]:
     """What the run's open question asks of this turn: a delivered, unexpired,
     unanswered card waits on the operator; an answer being finished waits on Casa Browser; a
-    card still being delivered waits; a withheld card, or none at all, is posted again."""
-    withheld = in_flight = False
+    card still being delivered waits; a withheld card, or none at all, is posted again, and so
+    is a card Casa has forgotten (the latest of the two decides the sentence). In the
+    specialist's own chat session an answer being finished is not said here: the result's
+    first lines say it (`answers.head`)."""
+    lost: str | None = None          # why the latest such card is not with the operator
+    in_flight = False
     for g in state.question_cards(run_id, question_id):
         s = state.card_state(g.group)
         if s.answered_kind is not None:
-            return [copy_text.ANSWER_IN_PROGRESS]
+            return [] if session.in_tree() else [copy_text.say("ANSWER_IN_PROGRESS")]
         if s.voided:
-            withheld = withheld or s.void_reason == "withheld"
+            if s.void_reason in ("withheld", "forgotten"):
+                lost = s.void_reason
             continue
         status = state.card_delivery_status(g.group)
         if status == "withheld":
             state.void_group(g.group, "withheld")
-            withheld = True
+            lost = "withheld"
         elif status in (None, "unknown"):
             state.void_group(g.group, "undelivered")
         elif s.expires_at > now:
             if status == "delivered":
-                return [copy_text.QUESTION_OPEN]
+                return [copy_text.say("QUESTION_OPEN")]
             in_flight = True
     if in_flight:
-        return [copy_text.QUESTION_UNCONFIRMED]
-    if withheld:
-        return [copy_text.QUESTION_WITHHELD]
+        return [copy_text.say("QUESTION_UNCONFIRMED")]
+    if session.in_tree() and _lapsing(run_id, question_id, now):
+        return []                       # the app is about to lapse it: the closing line waits
+    if lost:
+        return [copy_text.CARD_FORGOTTEN if lost == "forgotten" else copy_text.QUESTION_WITHHELD]
     return [copy_text.QUESTION_WAITING]
 
 
@@ -691,14 +739,68 @@ def _last_answer(run_id: str) -> list[str]:
     """The run's newest settled answer (its `taps` row): what the operator answered and what became of it.
     The steps list cannot say it: a long run's steps have moved on, and a compaction loses it."""
     last = state.last_settled_answer(run_id)
-    if last is None:
-        return []
-    label = last.payload.get("label") or ""
-    answer = {"q_confirm": f"Yes, {label}", "q_not_now": copy_text.NOT_NOW}.get(last.kind, label)
-    ago = (f" ({int((time.time() - last.settled_at) // 60)} min ago)"
-           if last.settled_at is not None else "")
-    return [copy_text.LAST_ANSWER.format(ago=ago, answer=" ".join(answer.split()),
-                                         receipt=last.receipt.replace("\\", ""))]
+    return [] if last is None else [answers.line(last)]
+
+
+def _recent_steps(client, run_id: str) -> list[dict]:
+    """The run's newest steps, which this process has then shown (`_cursor`). The previous
+    wake knows how far the run had got: no need to page from its first step again."""
+    wake = state.last_wake(run_id)
+    events, _ = _event_tail(client, run_id, max(wake[1] - EVENTS_SHOWN, 0) if wake else 0)
+    if events:
+        _cursor[run_id] = events[-1]["seq"]
+    else:
+        _cursor.setdefault(run_id, 0)
+    return events
+
+
+def _live_unsent(run_id: str, entry: dict) -> bool:
+    """The run waits for the operator in a live view nothing showed them the way to: its
+    button was withheld, or none was sent and the view was not opened from a question.
+    `unknown` (a Casa restart forgot the outcome) is not a button known lost.
+
+    In the specialist's own chat session the caller is then told to say, in a progress line,
+    where the view waits, and to wait: a progress line taken after the withheld button means
+    the operator has been told, and the run is waited on like any other in a live view."""
+    if entry["state"] != "waiting_live":
+        return False
+    link = state.latest_link(run_id)
+    if link is None:
+        return entry.get("pending_question") is None
+    if link.status != "withheld":
+        return False
+    told = state.last_beat(run_id) if session.in_tree() else None
+    return told is None or told <= link.deposited_at
+
+
+def _run_report(run_id: str, client, entry: dict, *, last_answer: bool = True,
+                events: list[dict] | None = None, never_came: bool = False,
+                lines: list[str] | tuple = ()) -> list[str]:
+    """Where the run stands, as the lines of a result, from its entry in the app's listing:
+    the operator's last answer and what became of it, the run's state, its task, the plan
+    they approved, its recent steps, and what its question and its live view ask of the
+    caller. `last_answer`: False in the specialist's own chat session, where a result's first
+    lines tell the answers (`answers.head`). `events`: the recent steps, when the caller has
+    read them already. `never_came` (a sign-in code that did not come) and `lines` (what
+    became of deliveries) close it."""
+    if events is None:
+        events = _recent_steps(client, run_id)
+    spec = state.run_binding(run_id).spec
+    out = [*(_last_answer(run_id) if last_answer else []), f"Run {run_id}: {entry['state']}.",
+           *_task_lines(spec)]
+    if entry.get("approved"):
+        out.append(copy_text.APPROVED_PLAN.format(plan=entry["approved"]))
+    if events:
+        out.append("Recent steps:")
+        out.extend(render_event(e) for e in events)
+    out.extend(card_notes(run_id, entry, time.time()))
+    if entry["state"] in ("waiting_live", "live"):
+        out.append(copy_text.say("LIVE_UNSENT" if _live_unsent(run_id, entry)
+                                 else "LIVE_WAITING"))
+    if never_came:
+        out.append(copy_text.CODE_NEVER_CAME)
+    out.extend(lines)
+    return out
 
 
 def _continue_run_id(run_id: str, client_factory) -> str:
@@ -713,8 +815,13 @@ def _continue_run_id(run_id: str, client_factory) -> str:
         untold = state.take_owed_ending(run_id) or not state.is_terminal(run_id)
         untold = untold and state.answer_of(run_id) is None     # v0.1.27: the operator has its answer
         state.mark_terminal(run_id)
+        if state.owner_gone_ended(run_id):
+            # the sweep ended it with its session gone: nobody was told, and nobody is owed
+            # a telling in a turn of its own. Why it ended is said each time it is asked
+            return " ".join([copy_text.ALREADY_FINISHED.format(state=final),
+                             copy_text.OWNER_GONE_ENDED, *lines])
         return " ".join([copy_text.ALREADY_FINISHED.format(state=final),
-                         copy_text.ENDED_TELL if untold else copy_text.ENDED_TOLD, *lines])
+                         copy_text.ENDED_TELL if untold else copy_text.say("ENDED_TOLD"), *lines])
     # a run waiting for the sign-in code it asked its requester for is not driven
     # (checked before the stall check: such a wake is not an idle one); an expired request is
     # said once.
@@ -722,47 +829,25 @@ def _continue_run_id(run_id: str, client_factory) -> str:
     never_came = False
     if hold is not None:
         if hold.until > time.time():
-            return "\n".join([copy_text.CODE_WAITING, *lines])
+            return "\n".join([copy_text.say("CODE_WAITING"), *lines])
         state.drop_code_hold(run_id)
         never_came = not hold.redeemed
     continuation.take(run_id)
     if state.answer_of(run_id) is not None:
         # v0.1.27: the operator has its answer; the sweep wakes such a run only for its files
-        return "\n".join([f"Run {run_id}: {entry['state']}.", copy_text.ANSWERED_BRIEF,
+        return "\n".join([f"Run {run_id}: {entry['state']}.", copy_text.say("ANSWERED_BRIEF"),
                           *unresolved_files(run_id), *lines])
     if state.answers_in_progress(run_id):
         _resume_answers(run_id)
         entry = _active(client).get(run_id) or entry
-    # the previous wake knows how far the run had got: no need to page from its first step again
-    wake = state.last_wake(run_id)
-    events, _ = _event_tail(client, run_id, max(wake[1] - EVENTS_SHOWN, 0) if wake else 0)
-    if events:
-        _cursor[run_id] = events[-1]["seq"]
-    else:
-        _cursor.setdefault(run_id, 0)
-    stalled = _stall_check(client, run_id, entry["state"], events[-1] if events else None)
+    events = _recent_steps(client, run_id)
+    # one process carries a marked run and knows what it did on it: no wake, no stall
+    stalled = (not session.in_tree()
+               and _stall_check(client, run_id, entry["state"], events[-1] if events else None))
     if stalled:
         return " ".join([copy_text.STALLED + _queue_next(binding), *lines])
-    spec = binding.spec
-    out = [*_last_answer(run_id), f"Run {run_id}: {entry['state']}.",
-           *_task_lines(spec)]
-    if entry.get("approved"):
-        out.append(copy_text.APPROVED_PLAN.format(plan=entry["approved"]))
-    if events:
-        out.append("Recent steps:")
-        out.extend(render_event(e) for e in events)
-    out.extend(card_notes(run_id, entry, time.time()))
-    if entry["state"] in ("waiting_live", "live"):
-        link = state.latest_link(run_id)
-        # `unknown` (a Casa restart forgot the outcome) is not a button known lost
-        unsent = (entry["state"] == "waiting_live"
-                  and (link.status == "withheld" if link is not None
-                       else entry.get("pending_question") is None))
-        out.append(copy_text.LIVE_UNSENT if unsent else copy_text.LIVE_WAITING)
-    if never_came:
-        out.append(copy_text.CODE_NEVER_CAME)
-    out.extend(lines)
-    return "\n".join(out)
+    return "\n".join(_run_report(run_id, client, entry, last_answer=not session.in_tree(),
+                                 events=events, never_came=never_came, lines=lines))
 
 
 @tool("continue_run",
@@ -770,18 +855,40 @@ def _continue_run_id(run_id: str, client_factory) -> str:
       "(\"Continue browsing run <run_ref>.\"). Returns where the run stands.",
       obj(run_ref={"type": "string", "minLength": 1, "maxLength": 80,
                    "pattern": r"^[A-Za-z0-9_:.-]{1,80}$"}),
-      ending=copy_text.CONTINUATION_ENDING)
+      # in the specialist's own chat session no call is a continuation turn's
+      ending=lambda: None if session.in_tree() else copy_text.CONTINUATION_ENDING)
 def continue_run(args: dict) -> str:
     return _continue(args["run_ref"])
 
 
+def _names_a_request(kind: str, rest: str) -> bool:
+    """Whether a `request:`, `intent:` or `admission:` reference names a request this plugin
+    has a record of."""
+    if kind == "request":
+        return state.admission(rest) is not None
+    if kind == "intent":
+        return state.intent(rest) is not None
+    return state.by_confirmation(rest) is not None
+
+
 def _continue(ref: str) -> str:
     if continuation.ref_stopped(ref):
-        raise Refused(copy_text.STOPPED)        # no app call, no POST
+        raise Refused(copy_text.say("STOPPED"))     # no app call, no POST
+    kind, _, rest = ref.partition(":")
+    if rest and kind in ("admission", "request", "intent"):
+        # these references are for the task Casa writes into a continuation turn, which a
+        # marked request never gets: in the specialist's own chat session a run is named by
+        # its id, and a reference that names nothing is no run that turns carry on
+        marked = state.ref_in_tree(ref)
+        if session.in_tree() and (marked or not _names_a_request(kind, rest)):
+            raise Refused(copy_text.NAME_THE_RUN)
+        # a request is driven only the way it was started
+        refusal = continuation.other_kind(marked)
+        if refusal is not None:
+            raise Refused(refusal)
     bound = continuation.check_turn_bound(None)
     if bound is not None:
         return bound
-    kind, _, rest = ref.partition(":")
     if rest and kind == "admission":
         return _continue_admission(rest, compatible_client)
     if rest and kind == "request":
@@ -1024,7 +1131,7 @@ def _step_sentence(step: dict, client=None, run_id: str | None = None) -> str:
     """The one sentence for an outcome that is not `done`."""
     outcome = step["outcome"]
     if outcome == "asked":
-        return copy_text.STEP_ASKED
+        return copy_text.say("STEP_ASKED")
     if outcome == "look_first":
         return copy_text.STEP_LOOK_FIRST.format(note=step["note"])
     if outcome == "not_run":
@@ -1068,12 +1175,12 @@ def _withdraw_for_plan(client, run_id: str) -> None:
 def _asked_sentence(client, run_id: str, planned: bool) -> str:
     """What an asked step says: a question a plan could still widen offers that first."""
     if planned:
-        return copy_text.STEP_ASKED
+        return copy_text.say("STEP_ASKED")
     try:
         may_replace = _plan_may_replace(client, run_id) is not None
     except AppError:
         may_replace = False
-    return copy_text.STEP_ASKED_PLAN if may_replace else copy_text.STEP_ASKED
+    return copy_text.say("STEP_ASKED_PLAN" if may_replace else "STEP_ASKED")
 
 
 @tool("run_act",
@@ -1245,8 +1352,8 @@ def _site_label(client, site_id: str) -> str:
 
 @tool("request_login_code",
       "The site emailed a sign-in code: this records that the run waits for it (up to 10 "
-      "minutes) and gives the one line that asks whoever asked you for it. End your turn with "
-      "exactly that line.", obj(run_id=ID))
+      "minutes) and gives the one line that asks whoever asked you for it. End with exactly that "
+      "line.", obj(run_id=ID))
 def request_login_code(args: dict) -> str:
     run_id = args["run_id"]
     binding, client = _prelude(run_id)
@@ -1263,9 +1370,9 @@ def request_login_code(args: dict) -> str:
         state.put_code_hold(run_id, site_id, token, binding.requester_id,
                             binding.requester_kind, now)
     state.touch_run(run_id)
-    line = copy_text.CODE_REQUEST.format(site=_site_label(client, site_id), run_id=run_id,
-                                         token=token)
-    return copy_text.CODE_REQUESTED.format(line=line)
+    line = copy_text.say("CODE_REQUEST").format(site=_site_label(client, site_id),
+                                                run_id=run_id, token=token)
+    return copy_text.say("CODE_REQUESTED").format(line=line)
 
 
 @tool("run_login_code",
@@ -1275,7 +1382,10 @@ def request_login_code(args: dict) -> str:
 def run_login_code(args: dict) -> str:
     """In the run's own turn, like any run step. From another turn (the requester's answer to
     `request_login_code`) only with that request's token and requester, and nothing else of the
-    run: the code goes in, the run's own turn carries on (the fast path; the sweep otherwise)."""
+    run: the code goes in, the run's own turn carries on (the fast path; the sweep otherwise).
+    In the specialist's own chat session every call on a marked run is the run's own: whoever
+    of the session has the code enters it, with no token. An unmarked run keeps the token
+    there too."""
     run_id = args["run_id"]
     continuation.refuse_if_stopped(run_id)
     bound = continuation.check_turn_bound(run_id)
@@ -1285,7 +1395,9 @@ def run_login_code(args: dict) -> str:
     if binding is None:
         raise Refused(copy_text.UNKNOWN_RUN)
     who = continuation.current_requester()
-    own = who.binding_ref == binding.binding_ref
+    # a marked run is every caller's in the specialist's own chat session: no request token
+    own = (who.binding_ref == binding.binding_ref
+           or (session.in_tree() and state.run_in_tree(run_id)))
     if own:
         binding, client = _prelude(run_id)
         site_id = (_active(client).get(run_id) or {}).get("code_site")
@@ -1340,7 +1452,7 @@ def _wait_notes(run_id: str, st: str, client) -> list[str]:
         return [copy_text.RUN_ENDED.format(state=st)]
     if st not in WAITING:
         return []
-    notes = [copy_text.END_TURN_WAITING]
+    notes = [copy_text.say("END_TURN_WAITING")]
     now = time.time()
     if st == "waiting_approval" and state.open_card(run_id, now, "question") is None:
         notes.append(copy_text.POST_CARD_FIRST)
@@ -1350,13 +1462,220 @@ def _wait_notes(run_id: str, st: str, client) -> list[str]:
     return notes
 
 
-@tool("run_wait", "Wait up to max_wait_s seconds (at most 55) for the run's state to change "
-      "or new steps to arrive.", obj(run_id=ID, max_wait_s={"type": "integer", "minimum": 1,
-                                                            "maximum": 55}))
+# -- run_wait in the specialist's own chat session -----------------------------------------
+# There a call waits with the run: while the run holds (for the operator, or for its turn) the
+# wait has no deadline of its own and ends when what the operator is asked changes. Whatever
+# ended it, the text is built afterwards from a new reading of the app, once any answer of
+# the operator has settled; what they answered is the result's first lines (`answers.head`).
+
+def _answer_due(run_id: str) -> bool:
+    """An answer of the run is being applied, or is settled and no result has told it."""
+    return bool(state.answers_in_progress(run_id) or state.untold_answers(run_id))
+
+
+def _watched(entry: dict) -> tuple:
+    """What a wait watches of a run: its state and the question it waits on. A live view
+    asked for and a live view open are one state (opening it ends no wait; Done, or its
+    expiry, does), and while it lasts the question is not watched: its hour can pass while
+    the operator still holds the page."""
+    if entry["state"] in ("waiting_live", "live"):
+        return ("live", None)
+    return (entry["state"], entry.get("pending_question"))
+
+
+def _card_status(run_id: str, entry: dict, now: float) -> str | None:
+    """What Casa said became of the card for the question the run waits on; None when no
+    card of that question is open (none posted, or it is answered, retired or expired)."""
+    card = state.open_card(run_id, now, "question")
+    if card is None or state.card_question(card.group) != entry.get("pending_question"):
+        return None
+    return state.card_delivery_status(card.group)
+
+
+def _lapsing(run_id: str, question_id: str | None, now: float) -> bool:
+    """The run's latest question card, delivered for this question, lapsed unanswered less
+    than `LAPSE_GRACE_S` ago: while the app still lists the question it is about to lapse it,
+    and a card posted now would be a second one for a question about to end."""
+    card = state.expired_card(run_id, now, "question")
+    return (card is not None and state.card_question(card.group) == question_id
+            and now - card.expires_at < LAPSE_GRACE_S
+            and state.card_delivery_status(card.group) == "delivered")
+
+
+def _retire_forgotten_card(run_id: str, entry: dict) -> None:
+    """Casa keeps a card's buttons in memory, so a card it delivered before it restarted takes
+    no tap, and Casa then answers `unknown` for its deposit. As a wait on a question begins,
+    Casa is asked once about the question's open card when this plugin holds it delivered; a
+    card Casa has forgotten is retired, and the wait says so and to post the question again
+    (`CARD_FORGOTTEN`). When Casa cannot be asked, the card stays as it was."""
+    if entry["state"] != "waiting_approval":
+        return
+    card = state.open_card(run_id, time.time(), "question")
+    if card is None or state.card_question(card.group) != entry.get("pending_question"):
+        return
+    row = state.card_delivery(card.group)
+    if row is None or row.status != "delivered":
+        return
+    try:
+        status = casa_broker.delivery_status(row.reference)
+    except casa_broker.BrokerFailed as exc:
+        log.warning("card not asked about: %s", exc.code.split(":", 1)[0])
+        return
+    if status == "unknown":
+        state.void_group(card.group, "forgotten")
+
+
+def _own_first(run_id: str, binding: state.RunBinding, runs: dict[str, dict]) -> str | None:
+    """The sentence for a run queued behind an earlier run of its own request that has not
+    ended: nobody else will carry that one on."""
+    ahead = [b for b in map(state.run_binding, runs)
+             if b is not None and b.run_id != run_id
+             and b.request_group == binding.request_group and b.position < binding.position]
+    if not ahead:
+        return None
+    return copy_text.WAIT_OWN_FIRST.format(run_id=min(ahead, key=lambda b: b.position).run_id)
+
+
+def _blocked(run_id: str, binding: state.RunBinding, runs: dict[str, dict]) -> str | None:
+    """The sentence for a run queued behind another request's marked run that nothing seems
+    to work on: no call of this process is open for it and its lease was last written more
+    than `BLOCKER_QUIET_S` ago. Nothing is ended here: whoever supervises decides. A run its
+    own turns carry on is left to them: its lease says nothing about the operator."""
+    now = time.time()
+    for other in runs.values():
+        if other["run_id"] == run_id or other["state"] == "queued":
+            continue
+        b = state.run_binding(other["run_id"])
+        if (b is None or b.request_group == binding.request_group
+                or not state.run_in_tree(other["run_id"])
+                or tooling.in_flight(other["run_id"])):
+            continue
+        written = state.lease_written(other["run_id"])
+        if written is not None and now - written > BLOCKER_QUIET_S:
+            return copy_text.WAIT_BLOCKED.format(run_id=other["run_id"],
+                                                 minutes=int((now - written) // 60))
+    return None
+
+
+def _closing(run_id: str, binding: state.RunBinding, runs: dict[str, dict],
+             entry: dict) -> str | None:
+    """How a wait's text closes for a run that holds, judged on this reading of the app:
+    `WAIT_AGAIN` or `WAIT_QUEUED` when there is something to wait for; otherwise what to do
+    first, since a wait would wait for nothing (no card or button in front of the operator,
+    a run of the same request to carry on first, a run ahead that nothing works on). None
+    for a run that does not hold."""
+    st = entry["state"]
+    if st == "queued":
+        return (_own_first(run_id, binding, runs) or _blocked(run_id, binding, runs)
+                or copy_text.WAIT_QUEUED)
+    if st == "waiting_approval":
+        now = time.time()
+        shown = (_card_status(run_id, entry, now) in ("delivered", "pending")
+                 or _lapsing(run_id, entry.get("pending_question"), now))
+        return copy_text.WAIT_AGAIN if shown else copy_text.POST_CARD_FIRST
+    if st == "waiting_live":
+        # the app takes no second request for a view while the run waits for the first
+        return copy_text.say("LIVE_UNSENT") if _live_unsent(run_id, entry) else copy_text.WAIT_AGAIN
+    return copy_text.WAIT_AGAIN if st == "live" else None
+
+
+def _wait_for_change(run_id: str, binding: state.RunBinding, client, runs: dict[str, dict],
+                     max_wait_s: int) -> None:
+    """Wait until something about the run has changed, or until there is nothing to wait
+    for; returns either way, and raises only when the app cannot be read `READ_TRIES` times
+    in a row. A run that holds is waited on with no deadline while the caller can be told
+    the call is alive, else for `max_wait_s`; a run that does not hold for `max_wait_s`, and
+    its new steps end the wait too."""
+    watched = _watched(runs[run_id])
+    holding = runs[run_id]["state"] in HOLDING
+    deadline = (None if holding and tooling.has_progress()
+                else time.monotonic() + max_wait_s)
+    after = _cursor.get(run_id, 0)
+    failed, asked, read = 0, time.monotonic(), True
+    while True:
+        try:
+            if not read:
+                runs = _active(client)
+            steps = not holding and bool(_event_tail(client, run_id, after)[0])
+            failed = 0
+        except AppError:
+            failed += 1                  # one round, not an error
+            if failed >= READ_TRIES:
+                raise
+        else:
+            entry = runs.get(run_id)
+            if entry is None or steps or _watched(entry) != watched or _answer_due(run_id):
+                return
+            if (_card_status(run_id, entry, time.time()) == "pending"
+                    and time.monotonic() - asked >= DELIVERY_POLL_S):
+                # outside this session the sweep retires a card Casa withheld; here nothing
+                # else would, and the wait would go on for a card nobody has
+                deliveries.settle_deliveries(binding.binding_ref)
+                asked = time.monotonic()
+            if _closing(run_id, binding, runs, entry) not in (
+                    None, copy_text.WAIT_AGAIN, copy_text.WAIT_QUEUED):
+                return
+        left = None if deadline is None else deadline - time.monotonic()
+        if left is not None and left <= 0:
+            return
+        # a wait shorter than one look still lasts its time
+        tooling.pause(POLL_S if left is None else min(POLL_S, left))
+        read = False
+
+
+def _after_wait(run_id: str, binding: state.RunBinding, client) -> list[str]:
+    """What a wait returns, always built the same way: an answer of the operator that is
+    still being applied is waited for (`ANSWER_SETTLE_S` at most), then the app is read
+    again and every line comes from that reading, never from the one that ended the wait."""
+    until = time.monotonic() + ANSWER_SETTLE_S
+    while state.answers_in_progress(run_id):
+        _resume_answers(run_id)          # applies it here when the process that had it is gone
+        left = until - time.monotonic()
+        if left <= 0 or not state.answers_in_progress(run_id):
+            break
+        tooling.pause(min(SETTLE_POLL_S, left))
+    runs = _active(client)
+    entry = runs.get(run_id)
+    if entry is None:                    # no longer listed: it has ended
+        entry = {"run_id": run_id, "state": _run_state(client, run_id), "pending_question": None}
+    out = _run_report(run_id, client, entry, last_answer=False)
+    if entry["state"] in TERMINAL:
+        state.heard_ending(run_id)       # this call has heard it, nothing else tells it
+        closing = copy_text.RUN_ENDED.format(state=entry["state"])
+    elif state.answers_in_progress(run_id):
+        closing = None                   # the result's first line says so, and what to do
+    else:
+        closing = _closing(run_id, binding, runs, entry)
+    said = closing == copy_text.POST_CARD_FIRST and copy_text.CARD_FORGOTTEN in out
+    if closing is not None and closing not in out and not said:
+        out.append(closing)
+    if entry["state"] in TERMINAL and state.owner_gone_ended(run_id):
+        out.append(copy_text.OWNER_GONE_ENDED)       # the sweep ended it, its session gone
+    return out
+
+
+def _wait_in_tree(run_id: str, binding: state.RunBinding, client, max_wait_s: int) -> str:
+    """`run_wait` in the specialist's own chat session. No wait for a run that has ended, nor
+    while an answer of the operator is being applied or is not yet told."""
+    client.timeout_s = min(client.timeout_s, 5.0)
+    runs = _active(client)
+    if run_id in runs and not _answer_due(run_id):
+        _retire_forgotten_card(run_id, runs[run_id])
+        _wait_for_change(run_id, binding, client, runs, max_wait_s)
+    return "\n".join(_after_wait(run_id, binding, client))
+
+
+@tool("run_wait",
+      "Wait for the run's state to change or new steps to arrive: up to max_wait_s seconds "
+      "(at most 55); in your own chat session, a run that waits for the operator is waited on "
+      "until they act. The result says what to do next.",
+      obj(run_id=ID, max_wait_s={"type": "integer", "minimum": 1, "maximum": 55}))
 def run_wait(args: dict) -> str:
     _driving()
     run_id = args["run_id"]
-    _, client = _prelude(run_id)
+    binding, client = _prelude(run_id)
+    if session.in_tree():
+        return _wait_in_tree(run_id, binding, client, args["max_wait_s"])
     # never wait into the turn bound: the client refuses any request past it
     wait = min(args["max_wait_s"], max(continuation.turn_remaining() - POLL_S, 0))
     deadline = time.monotonic() + wait
@@ -1368,7 +1687,7 @@ def run_wait(args: dict) -> str:
         events, count = _event_tail(client, run_id, after)
         if events or st != first["state"] or time.monotonic() + POLL_S > deadline:
             break
-        time.sleep(POLL_S)
+        tooling.pause(POLL_S)
         st = wire.parse_run(client.request("GET", f"/v1/runs/{run_id}"))["state"]
     if events:
         _cursor[run_id] = events[-1]["seq"]
@@ -1516,12 +1835,13 @@ def undelivered(run_id: str, file_ids: list[str]) -> list[str]:
 
 def _answered_ending(answered: state.Answered) -> str:
     """v0.1.27: how a finish of a run show_sources answered ends: silent once Casa confirmed the
-    message delivered; otherwise (withheld, or its outcome not known) one plain line that it may
+    message delivered (`ANSWER_SENT`; in the specialist's own chat session one line saying it
+    was sent); otherwise (withheld, or its outcome not known) one plain line that it may
     not have reached the operator, never the answer again (a silent finish would drop a withheld
     post's warning)."""
     status = state.recorded_status(answered.reference)
     return copy_text.ANSWERED_WITH_SOURCES + " " + (
-        copy_text.HANDED_OVER_SILENT if status == "delivered" else copy_text.ANSWER_UNCONFIRMED)
+        copy_text.say("ANSWER_SENT" if status == "delivered" else "ANSWER_UNCONFIRMED"))
 
 
 @tool("run_finish",
@@ -1558,7 +1878,7 @@ def run_finish(args: dict, delivery) -> str:
         _, after = _end_run(args, "finish", body)
     else:
         after = close_run(compatible_client(bounded=False), binding, run_id, "finish", body)
-    to_operator = (copy_text.SPEAK_TO_THE_OPERATOR
+    to_operator = (copy_text.say("SPEAK_TO_THE_OPERATOR")
                    if binding.requester_kind == "operator_resident" else "")
     if to_operator and answered is not None:
         # v0.1.27: show_sources already gave the operator the answer (or Casa's line about it, when Casa
@@ -1590,6 +1910,8 @@ def run_cancel(args: dict) -> str:
       "requester's runs still going, and any notices for the operator.",
       obj(), slot="notice")
 def browser_status(args: dict, delivery) -> str:
+    """A look: it passes no gate, so it claims no run, in any session (a session that only
+    looks at what is going must not become the owner of what another one left)."""
     who = continuation.current_requester()
     notes = deliveries.settle_deliveries(who.binding_ref)
     client = compatible_client()

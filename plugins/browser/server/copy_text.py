@@ -5,7 +5,12 @@ is ever built from text the app or Casa sent.
 (Named `copy_text`, not `copy`: this directory is the first entry of the
 server's `sys.path`, and a module named `copy` would replace the standard
 library's for every module that imports it.)
+
+Some sentences tell a turn how to end. In the specialist's own chat session
+nothing ends its turn to be continued later, so those sentences have a second
+form there (`TREE_FORM`), and the code that says one reads it through `say`.
 """
+import session
 
 APP_OLDER = "Casa Browser needs updating before Fido can browse."
 APP_NEWER = "Fido needs updating before it can use this Casa Browser."
@@ -139,9 +144,26 @@ PLAN_TOO_LONG = ("That plan cannot go on a question: it must be plain text (no t
                  "control characters) and fit six messages. Nothing was done; shorten it.")
 APPROVED_PLAN = "The operator approved this plan with one Yes:\n{plan}"
 POST_CARD_FIRST = "Post the question first: post_question."
+#: how a wait in the specialist's own chat session closes while the run still holds
+WAIT_AGAIN = ("The run waits for the operator. Call run_wait again: it returns when they have "
+              "acted.")
+WAIT_QUEUED = ("Casa Browser runs one browsing task at a time and this one waits its turn. Call "
+               "run_wait again: it returns when it starts.")
+WAIT_OWN_FIRST = ("This run starts when run {run_id} of the same request has ended: carry on "
+                  "with that one first.")
+WAIT_BLOCKED = ("This run waits behind another browsing task (run {run_id}), whose helper has "
+                "made no browser call for {minutes} minutes. End now and say exactly that in "
+                "your result: Fido checks who is carrying that task on.")
 SEND_LINK_FIRST = "Send the live-view link first (request_live_view)."
 UNKNOWN_RUN = "Fido has no record of that run."
 NOT_YOUR_RUN = "That run belongs to another request."
+#: a request is carried to its end by the kind of session that started it: the specialist's
+#: own chat session, or the request's own turns; the other kind is refused
+DRIVEN_IN_CHAT = ("Only Fido's own chat session can carry this run on; this turn cannot "
+                  "drive it.")
+DRIVEN_BY_TURNS = ("This run is carried on by its own turns and continues by itself: leave it "
+                   "to them.")
+NAME_THE_RUN = "Name the run itself: browser_status lists the runs that are going."
 NO_SUCH_SITE = "Casa Browser has no site {site_id}; browser_status lists the sites."
 SITE_RULE_ACCOUNT = ("An account run needs at least one of the operator's sites with account "
                      "access.")
@@ -176,6 +198,10 @@ ENDED_TELL = ("Nothing was driving it when it ended, so whoever asked has not he
 ENDED_TOLD = ("Whoever asked was already told how it ended: in a continuation turn your whole "
               "answer is exactly <silent/>.")
 RUN_ENDED = "The run has ended ({state})."
+#: after RUN_ENDED or ALREADY_FINISHED, for a run of the specialist's own chat session that
+#: the sweep ended because that session's process was gone
+OWNER_GONE_ENDED = ("It was ended because the session that was working on it had been closed "
+                    "for more than ten minutes. If the task is still wanted, start it again.")
 EARLIER_STEPS = "({n} earlier steps not shown.)"
 LAST_ANSWER = "The operator's last answer{ago}: {answer}. What happened: {receipt}"
 LIVE_IS_OPERATORS = "The live view is the operator's; it ends when they press Done."
@@ -185,7 +211,7 @@ FINISHED = "Finished the run ({status})."
 SPEAK_TO_THE_OPERATOR = (" Your answer reaches the operator in their own chat: speak to them as "
                          "you (\"the time you set\"), never as \"the operator\".")
 #: v0.1.27: the run's answer went out with show_sources, so the finish never asks for it: it
-#: ends silent once Casa confirmed it delivered (HANDED_OVER_SILENT), else with
+#: ends silent once Casa confirmed it delivered (ANSWER_SENT), else with
 #: ANSWER_UNCONFIRMED
 ANSWERED_FINISHED = "The run is already finished."
 #: v0.1.27: Casa did not confirm the answer's message reached the operator
@@ -195,6 +221,10 @@ ANSWER_UNCONFIRMED = ("Casa could not confirm that message reached the operator:
 ANSWERED_WITH_SOURCES = " Your answer went out with show_sources: never write it again."
 CANCELLED = "Cancelled the run."
 NEXT_QUEUED = " The next run of this request continues in a fresh turn."
+#: said in the specialist's own chat session after it cancelled a run of a request that its
+#: own turns carry on
+NEXT_BY_TURNS = (" The next run of this request is {run_id}; it is carried on by its own "
+                 "turns: leave it to them.")
 PAGE_CHANGED = "That handle is not on the page as last observed: observe again and use one it lists."
 STALLED = ("Nothing happened on this run during the last turn, so it has been stopped. Tell "
            "whoever asked in one or two plain lines what stopped it and what they can do (ask "
@@ -387,6 +417,9 @@ QUESTION_POSTED_NO_CONFIRM = ("Asked the operator; the picture did not reach the
                               "continues the run.")
 QUESTION_WAITING = "A question waits with no card: call post_question with run_id."
 QUESTION_WITHHELD = "The question did not reach the operator: post it again with post_question."
+#: a card Casa delivered and no longer knows: its buttons take no tap (`tools_run`'s wait)
+CARD_FORGOTTEN = ("The operator's card for this question stopped working when Casa restarted: "
+                  "post the question again (post_question).")
 ANSWER_IN_PROGRESS = ("The operator answered the question; Casa Browser is finishing it. End "
                       "your turn; the result continues the run.")
 ANSWER_APPLIED = "The operator's answer was applied: {receipt}"
@@ -499,3 +532,88 @@ CODE_WAITING = ("This run is waiting for the sign-in code you asked for. End you
                 "your whole answer is exactly <silent/>.")
 CODE_NEVER_CAME = ("The sign-in code you asked for did not come in 10 minutes. Offer the login "
                    "live view (request_live_view, purpose login).")
+
+
+# -- the same sentence in the specialist's own chat session ------------------------------------
+#: a run_finish after show_sources posted the answer, and show_sources' own result when it
+#: finished the run: the operator has the answer, and nothing is waited for
+ANSWER_SENT = HANDED_OVER_SILENT
+
+#: name -> what that sentence says in the specialist's own chat session, where a call waits
+#: for the operator and no turn ends to be continued
+TREE_FORM = {
+    "END_TURN_WAITING": WAIT_AGAIN,
+    "HANDED_OVER_SILENT": ("The operator has it. Call run_wait now and write nothing: it "
+                           "returns when they have answered, or when the question has lapsed."),
+    "HANDED_OVER_LINE": ("The operator has it. Call run_wait now and write nothing: it "
+                         "returns when they have answered, or when the question has lapsed."),
+    "STEP_ASKED": STEP_ASKED.replace("then end your turn; the answer continues the run.",
+                                     "then call run_wait: it returns with their answer."),
+    "STEP_ASKED_PLAN": STEP_ASKED_PLAN.replace(
+        "then end your turn; the answer continues the run.",
+        "then call run_wait: it returns with their answer."),
+    "LOGIN_ASKED": LOGIN_ASKED.replace("then end your turn.",
+                                       "then call run_wait: it returns with their answer."),
+    "QUESTION_OPEN": ("The operator's question about this is open. Call run_wait: it returns "
+                      "when they have answered."),
+    "QUESTION_UNCONFIRMED": ("The operator's question is still being delivered. Call run_wait "
+                             "again."),
+    "ANSWER_IN_PROGRESS": ("The operator answered the question; Casa Browser is finishing it. "
+                           "Call run_wait: it returns with what happened."),
+    "LIVE_WAITING": ("The operator has the live view. Call run_wait: it returns when they have "
+                     "pressed Done, or when the view has expired unopened."),
+    "LIVE_UNSENT": ("The live-view button did not reach the operator, and it cannot be sent "
+                    "again while the run waits for them: send one progress line saying the live "
+                    "view waits for them on Casa Browser's page, then call run_wait."),
+    "STOPPED": ("The operator stopped this browsing themselves and has been told. Make no more "
+                "calls for it. End now; your result is one line saying they stopped it."),
+    "CODE_REQUEST": ("I need the sign-in code the {site} site just emailed (only an email from "
+                     "{site}, received in the last few minutes), for run {run_id}. Resume me "
+                     "with the code."),
+    "CODE_REQUESTED": ("End now with exactly this line as your whole result; you are resumed "
+                       "with the code, and the run waits up to 10 minutes for it:\n{line}"),
+    "CODE_WAITING": ("This run is still waiting for the sign-in code you asked for. End with "
+                     "one line saying you still need it."),
+    "ENDED_TOLD": "Whoever gave you the task was already told how it ended.",
+    "NEXT_QUEUED": " The next run of this request is {run_id}: carry on with it.",
+    # a request that did not fully start is not marked: its own turns carry it on, and the
+    # session that started it is refused on its runs (`DRIVEN_BY_TURNS`)
+    "SUBMIT_PARTIAL": ("Started {done} of {total} run(s); the rest are recorded. This task "
+                       "now carries on by itself in Casa's own turns: make no more calls for "
+                       "it, and say in your result that it carries on by itself."),
+    "ANSWER_UNCONFIRMED": ("Casa could not confirm that message reached the operator: say in "
+                           "your result that your answer may not have reached them and that "
+                           "they can ask again, and never repeat the answer."),
+    "ANSWERED_BRIEF": ANSWERED_BRIEF.replace("; end your turn as its result says.", "."),
+    "SOURCES_ALREADY": SOURCES_ALREADY.replace("; end your turn as its result says.", "."),
+    "SOURCES_FINISH": SOURCES_FINISH.replace(" and end your turn as its result says.", "."),
+    "ANSWER_SENT": ("The operator has the answer with its sources. Do not send it again; say in "
+                    "your result that it was sent."),
+    "SPEAK_TO_THE_OPERATOR": (" Your result goes to the Fido the operator talks to, not to the "
+                              "operator: say what you found or did, and what you showed them."),
+}
+
+#: name -> why that sentence is never said in the specialist's own chat session (a dict
+#: entry by `NAME['key']`)
+NOT_IN_A_TREE = {
+    "END_TURN_BOUND": "the turn bound and the step bound do not apply there",
+    "BY_CODE['turn_bound']": "the turn bound and the step bound do not apply there",
+    "END_TURN_STEPS": "the turn bound and the step bound do not apply there",
+    "CONFIRMATION_SILENT": ("Casa admits every request at once since 0.388.0, and that session "
+                            "needs 0.389.0"),
+    "CONFIRMATION_LINE": ("Casa admits every request at once since 0.388.0, and that session "
+                          "needs 0.389.0"),
+    "ADMISSION_STILL_PENDING": ("Casa admits every request at once since 0.388.0, and that "
+                                "session needs 0.389.0"),
+    "CONTINUATION_ENDING": "continue_run has no ending there",
+    "FILE_FOR_OPERATOR": "handoff_files does not refuse there",
+}
+
+
+def say(name: str) -> str:
+    """The sentence `name` as this session says it: its form for the specialist's own chat
+    session when the process serves that session and the sentence has one, else the
+    sentence itself."""
+    if session.in_tree() and name in TREE_FORM:
+        return TREE_FORM[name]
+    return globals()[name]

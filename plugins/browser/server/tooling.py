@@ -18,47 +18,161 @@ A tool is registered with `@tool(name, description, schema, slot=None)`:
 
 Failures become one fixed sentence plus the failure's code word, never text
 the app or Casa wrote.
+
+A process that serves several calls at once (the specialist's own chat session)
+runs each on its own thread: the thread holds `LOCK` for the whole call, so the
+plugin's code still runs on one thread at a time, and only `pause` lets go of
+it. What belongs to one call (its notes, its picture, its run's count, its
+cancel signal, the run it serves) is kept per thread.
+
+In that session a result that is being written for the run its call served
+opens with what the operator has answered since the last one (`result_head`).
 """
 from __future__ import annotations
 
 import json
 import re
+import threading
+import time
+from collections.abc import Callable
 
 import copy_text
 from app_client import AppError, sentence_for
 from casa_broker import BrokerFailed, DepositFailed
 
 TOOLS: dict[str, dict] = {}
-#: the calls this process has served: one process per turn, so this turn's (the step bound)
+#: the calls this process has served. A process outside the specialist's own chat session
+#: serves one turn, so there this is the turn's count (the step bound); that session's process
+#: serves every turn of the session, and the step bound does not apply in it
 calls_made = 0
-#: this call's run, counted over all that run's turns (the loop catch); 0 for no run
-run_calls = 0
-#: sentences code wants on the current call's result (delivery outcomes)
-_NOTES: list[str] = []
-#: the picture the current call returns beside its text, base64
-_IMAGE: str | None = None
 #: a longer result is cut: above 50,000 characters the CLI moves it to a file Fido cannot open
 MAX_RESULT_CHARS = 48_000
+#: held for the whole of every tool call that a thread serves, once; only `pause` lets go
+LOCK = threading.RLock()
+#: run id -> the lines its next result opens with (what the operator answered); the module
+#: that knows the answers sets it when it is imported, as tools register themselves
+result_head: Callable[[str], list[str]] | None = None
 
+
+class _Call(threading.local):
+    """What the thread serving a call keeps for it."""
+
+    def __init__(self):
+        #: this call's run, counted over all that run's turns (the loop catch); 0 for no run
+        self.run_calls = 0
+        #: sentences code wants on this call's result (delivery outcomes)
+        self.notes: list[str] = []
+        #: the picture this call returns beside its text, base64
+        self.image: str | None = None
+        #: set when the call's request is cancelled; None when the call cannot be
+        self.cancel: threading.Event | None = None
+        #: tells the caller a waiting call is alive; None when the caller gave no way to
+        self.progress = None
+        #: the run this call serves (`serve`), until the call ends
+        self.run: str | None = None
+        #: whether this call's result tells that run's answers
+        self.tells = True
+
+
+_CALL = _Call()
+#: the threads now inside `pause`: they hold no lock
+_PAUSED: set[int] = set()
+#: thread -> the run its call serves now (`serve`)
+_SERVED: dict[int, str] = {}
+
+
+def __getattr__(name: str):
+    # `tooling.run_calls`: the count of the call this thread serves
+    if name == "run_calls":
+        return _CALL.run_calls
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def note(sentence: str) -> None:
     """Add a sentence to the result of the tool call now running."""
-    if sentence not in _NOTES:
-        _NOTES.append(sentence)
+    if sentence not in _CALL.notes:
+        _CALL.notes.append(sentence)
 
 
 def attach_image(b64: str) -> None:
     """Return this picture beside the text of the tool call now running."""
-    global _IMAGE
-    _IMAGE = b64
+    _CALL.image = b64
 
 
 def take_image() -> str | None:
     """The picture of the call that just ended, once."""
-    global _IMAGE
-    image, _IMAGE = _IMAGE, None
+    image, _CALL.image = _CALL.image, None
     return image
+
+
+class Cancelled(BaseException):
+    """The call's request was cancelled: the call ends and answers nothing."""
+
+
+def bind(cancel: threading.Event | None, progress) -> None:
+    """What the thread serving a call knows about it: the event set when its request is
+    cancelled, and a function that tells the caller the call is alive (None when the request
+    named no way to). The thread then runs the call holding `LOCK`. `bind(None, None)` clears
+    both."""
+    _CALL.cancel, _CALL.progress = cancel, progress
+
+
+def has_progress() -> bool:
+    """Whether the call this thread serves can tell its caller that it is alive."""
+    return _CALL.progress is not None
+
+
+def serve(run_id: str, *, tells: bool = True) -> None:
+    """The call this thread is answering serves this run, from now until the call ends.
+    `tells`: its result opens with what the operator has answered for the run; not so for a
+    call that may come from someone who is not carrying the run on, and whose result must not
+    use up an answer the one who does still needs."""
+    _CALL.run, _CALL.tells = run_id, tells
+    _SERVED[threading.get_ident()] = run_id
+
+
+def served_run() -> str | None:
+    """The run the call this thread is answering serves, or None."""
+    return _CALL.run
+
+
+def in_flight(run_id: str) -> bool:
+    """Whether some call of this process serves the run now, on any thread."""
+    return run_id in list(_SERVED.values())
+
+
+def _served_no_more() -> None:
+    _CALL.run, _CALL.tells = None, True
+    _SERVED.pop(threading.get_ident(), None)
+
+
+def paused(ident: int | None) -> bool:
+    """Whether the thread `ident` is inside `pause` now."""
+    return ident in _PAUSED
+
+
+def pause(seconds: float) -> None:
+    """Wait `seconds` inside a tool. For a call a thread serves, `LOCK` is let go for the
+    wait, so other calls run meanwhile; the wait ends early when the call's request is
+    cancelled, and `Cancelled` is then raised once the lock is held again, with nothing more
+    told to the caller. With nothing bound (a process that answers one call at a time) it is
+    `time.sleep`."""
+    cancel = _CALL.cancel
+    if cancel is None:
+        time.sleep(seconds)
+        return
+    me = threading.get_ident()
+    LOCK.release()
+    _PAUSED.add(me)
+    try:
+        cancel.wait(seconds)
+    finally:
+        _PAUSED.discard(me)              # before the lock: a call that wants it is at work
+        LOCK.acquire()
+    if cancel.is_set():
+        raise Cancelled()
+    if _CALL.progress is not None:
+        _CALL.progress()
 
 
 UNKNOWN_MEMBER = "(an argument this tool does not take)"
@@ -185,9 +299,10 @@ def obj(required: list[str] | None = None, **props) -> dict:
 # -- registration and dispatch --------------------------------------------------------------
 
 def tool(name: str, description: str, schema: dict, *, slot: str | None = None,
-         ending: str | None = None, receipt: bool = False):
+         ending: str | Callable[[], str | None] | None = None, receipt: bool = False):
     """Register a tool. `ending`, when given, is appended as the last line of
-    EVERY result of the tool — argument errors and failures included. A
+    EVERY result of the tool — argument errors and failures included; a function
+    is asked at each result and may answer None (no last line this time). A
     `receipt` tool's result is JSON Casa itself parses: no note is added to it, and it is never
     cut."""
     def register(fn):
@@ -201,16 +316,24 @@ def call(name: str, arguments) -> tuple[str, bool]:
     """Run one tool: `(text, is_error)`. The ONLY producer of a tool's result:
     every outcome — an argument of any wrong type, a refusal, a failure, a
     result — goes through `_finish`, so a delivering tool always answers its
-    envelope and a tool with an ending always ends with it."""
-    global calls_made, run_calls, _IMAGE
+    envelope and a tool with an ending always ends with it. The run the call
+    served (`serve`) is let go when it ends, answered or cancelled."""
+    try:
+        return _answer(name, arguments)
+    finally:
+        _served_no_more()
+
+
+def _answer(name: str, arguments) -> tuple[str, bool]:
+    global calls_made
     calls_made += 1                     # every call takes a model turn, refused or not
-    run_calls, _IMAGE = 0, None
+    _CALL.run_calls, _CALL.image = 0, None
     spec = TOOLS.get(name)
     if spec is None:
         return copy_text.UNKNOWN_TOOL, True
     if arguments is None:
         arguments = {}
-    _NOTES.clear()
+    _CALL.notes.clear()
     delivery = Delivery(spec["slot"]) if spec["slot"] else None
     bad = check_arguments(arguments, spec["schema"])
     if bad is not None:
@@ -218,26 +341,27 @@ def call(name: str, arguments) -> tuple[str, bool]:
                     else copy_text.BAD_ARGUMENTS.format(name=bad))
         return _finish(spec, delivery, sentence, True)
     if isinstance(arguments.get("run_id"), str):
-        run_calls = _count(arguments["run_id"])
+        _CALL.run_calls = _count(arguments["run_id"])
     try:
         if delivery is None:
             text_ = spec["fn"](arguments)
         else:
             text_ = spec["fn"](arguments, delivery)
         if _stopped(arguments):
-            return _finish(spec, delivery, copy_text.STOPPED, False, ending=False)
+            return _finish(spec, delivery, copy_text.say("STOPPED"), False, ending=False)
         return _finish(spec, delivery, text_, False)
     except ToolError as exc:
         if _stopped(arguments):
-            return _finish(spec, delivery, copy_text.STOPPED, False, ending=False)
+            return _finish(spec, delivery, copy_text.say("STOPPED"), False, ending=False)
         return _finish(spec, delivery, exc.text, True)
     except BaseException as exc:  # noqa: BLE001 — a fixed sentence, never the text
-        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-            raise
-        if (isinstance(exc, Refused) and exc.text == copy_text.STOPPED) or _stopped(arguments):
+        if isinstance(exc, (KeyboardInterrupt, SystemExit, Cancelled)):
+            raise                       # no result: the process ends, or the caller let go
+        if ((isinstance(exc, Refused) and exc.text == copy_text.say("STOPPED"))
+                or _stopped(arguments)):
             # refused before any app call (the seal of the operator's Stop), or the call the Stop cut: the
             # Stop's own classification keeps the run's ending, not this call
-            return _finish(spec, delivery, copy_text.STOPPED, False, ending=False)
+            return _finish(spec, delivery, copy_text.say("STOPPED"), False, ending=False)
         if (isinstance(exc, AppError) and exc.code == "interrupted"
                 and isinstance(arguments.get("run_id"), str)):
             # the app answered that this run was interrupted; this turn has heard it
@@ -278,19 +402,49 @@ def _stopped(arguments: dict) -> bool:
         return False
 
 
+def _answers_head(spec: dict, delivery: "Delivery | None", stopped: bool) -> list[str]:
+    """What the operator has answered for the run this call served, for the top of its
+    result; the answers are marked told here, as the result is written, and nowhere else.
+    Nothing, and nothing marked, for a call that served no run of the specialist's own chat
+    session, for the stopped sentence, for a receipt Casa itself parses, for a tool that
+    deposits (Casa replaces that result when it withholds the deposit) and for a call whose
+    result is not the one that tells (`serve`). A store that cannot be read costs the call
+    nothing: the answer is told by the next one."""
+    run = _CALL.run
+    if (result_head is None or run is None or not _CALL.tells or stopped
+            or delivery is not None or spec.get("receipt")):
+        return []
+    try:
+        return result_head(run)
+    except Exception:  # noqa: BLE001
+        return []
+
+
 def _finish(spec: dict, delivery: "Delivery | None", text_: str, is_error: bool, *,
             ending: bool = True) -> tuple[str, bool]:
-    global _IMAGE
-    if text_ == copy_text.STOPPED:
-        _NOTES.clear()                  # nothing more for this call: the operator's Stop says it
-        _IMAGE = None
+    cancel = _CALL.cancel
+    if cancel is not None and cancel.is_set():
+        # the caller has let go, whether or not the call ever waited: nothing is answered,
+        # so nothing is told
+        raise Cancelled()
+    notes = _CALL.notes
+    stopped = text_ == copy_text.say("STOPPED")
+    if stopped:
+        notes.clear()                   # nothing more for this call: the operator's Stop says it
+        _CALL.image = None
     if len(text_) > MAX_RESULT_CHARS and not spec.get("receipt"):
         text_ = text_[:MAX_RESULT_CHARS - len(copy_text.RESULT_CUT)] + copy_text.RESULT_CUT
-    if _NOTES and not spec.get("receipt"):
-        text_ = "\n".join([text_, *_NOTES])
-    _NOTES.clear()
+    if notes and not spec.get("receipt"):
+        text_ = "\n".join([text_, *dict.fromkeys(notes)])   # each note once, in order
+    notes.clear()
+    head = _answers_head(spec, delivery, stopped)
+    if head:
+        text_ = "\n".join([*head, text_])
     if delivery is not None:
         text_ = delivery.envelope(text_)
-    if ending and spec.get("ending"):
-        text_ = f"{text_}\n{spec['ending']}"
+    last = spec.get("ending") if ending else None
+    if callable(last):
+        last = last()
+    if last:
+        text_ = f"{text_}\n{last}"
     return text_, is_error
