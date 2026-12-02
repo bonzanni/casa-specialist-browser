@@ -14,7 +14,9 @@ first call to the last. Such a request is marked (`state.run_in_tree`). It has
 no turn bound and no step bound, Casa is never asked to continue it (`queue`),
 and it is driven only from that kind of session, as every other request is
 driven only from its own turns (`require_binding`). The process that last passed
-the gate for one of its runs owns the request (`state.own`).
+the gate for one of its runs owns the request (`state.own`). The sweep never
+names such a request for a driver, and ends a run of it only once its owner
+process has been gone for `OWNER_GONE_S` (`end_ownerless`).
 """
 from __future__ import annotations
 
@@ -313,6 +315,48 @@ def retry_answers(client, active: list[dict], attached_before: set | None = None
         state.heard_ending(rec.run_id)
 
 
+# -- a marked run whose owner is gone -------------------------------------------------------
+
+#: A marked run is ended once the process that owns its request has been gone this long: the
+#: specialist's own chat session was closed, and nothing else carries such a run on. It is
+#: the time a restarted Casa and a resumed helper need to claim the run again. While the
+#: owner lives nothing here ends a run, however long it has been quiet.
+OWNER_GONE_S = 660.0
+
+
+def end_ownerless(client, active: list[dict], now: float) -> None:
+    """Each sweep pass, in plugin code (no model, no Casa call), over the app's listing: a run
+    of a marked request whose owner process lives is left alone; one found without it for
+    more than `OWNER_GONE_S` (counted from the pass that first missed it) is cancelled in the
+    app and recorded as ended for that reason, which the next call for it tells. Never a run
+    the operator is in the live view of, one of a request they stopped (their Stop ends it),
+    or one that has ended already. An app error leaves the run for the next pass."""
+    marked = state.tree_requests()
+    if not marked:
+        return
+    sealed = state.sealed_requests()
+    for entry in active:
+        run_id = entry["run_id"]
+        binding = state.run_binding(run_id)
+        if (binding is None or binding.request_group not in marked
+                or binding.request_group in sealed or entry["state"] == "live"
+                or state.is_terminal(run_id)):
+            continue
+        if state.owner_alive(run_id):
+            state.clear_ownerless(run_id)
+            continue
+        if now - state.ownerless_since(run_id, now) <= OWNER_GONE_S:
+            continue
+        try:
+            client.request("POST", f"/v1/runs/{run_id}/cancel", {})
+        except app_client.AppError as exc:
+            log.warning("run without an owner not ended: %s", exc.code)
+            continue
+        state.mark_terminal(run_id)
+        state.put_owner_gone_ended(run_id, now)
+        log.warning("run ended: owner_gone")
+
+
 # -- the driver sweep -------------------------------------------
 
 STALE_S = 120.0
@@ -413,14 +457,18 @@ def sweep_answer(now: float | None = None) -> dict:
     most 50), plus `sweep_again_s` while the operator is in a live view, and `ended`: the
     requests of the last day that ended on their own, `[{ref: "request:<key>", binding_ref}]`
     (at most 50; v0.1.28), each confirmed by reading its runs from the app. Reads plugin state
-    and the app (its active listing, and a run's own state to confirm an end) only: no Casa call (the sweep runs outside any turn) and no
-    action on any run. A run under a code hold is never listed, on any path."""
+    and the app (its active listing, and a run's own state to confirm an end): no Casa call (the sweep runs outside any turn) and no
+    action on a run but the three its own code owes (`retry_stops`, `retry_answers`,
+    `end_ownerless`). A run under a code hold is never listed, on any path; neither is a run,
+    an intent or an admission of a marked request, and no extra pass is asked for one: the
+    specialist's own chat session carries it on."""
     now = time.time() if now is None else now
     out: list[dict] = []
     seen: dict[str, dict] = {}
     held = state.held_runs(now)          # waiting for a sign-in code it asked for
     retry_stops()                        # a cancel that did not land
     sealed = state.sealed_requests()     # a request the operator stopped: never listed, woken or owed
+    unlisted = sealed | state.tree_requests()    # and a marked one is never listed either
     again = False
 
     def add(ref: str, binding_ref: str, unless: list[str] | None = None) -> None:
@@ -473,7 +521,8 @@ def sweep_answer(now: float | None = None) -> dict:
                 # so whoever asked is told by a continuation (the app's late notice of it is not
                 # posted) — owed in the same commit, so no crash between them loses it
                 state.mark_terminal(b.run_id, owe_ending_at=now)
-        rows = [r for r in state.all_intents() if r.binding.request_group not in sealed]
+        end_ownerless(client, active, now)
+        rows = [r for r in state.all_intents() if r.binding.request_group not in unlisted]
         bindings = {r.binding.run_id: r.binding for r in rows if r.binding.run_id}
         for entry in active:
             b = bindings.get(entry["run_id"])
@@ -500,7 +549,7 @@ def sweep_answer(now: float | None = None) -> dict:
             if b is not None and run_id not in answered and not state.lease_live(run_id, now):
                 add(run_id, b.binding_ref)
     for adm in state.open_admissions():
-        if adm.request_key in sealed:
+        if adm.request_key in unlisted:
             continue
         if adm.status in ("requested", "admitted") and now - adm.created_at > STALE_S:
             add(f"request:{adm.request_key}", adm.binding_ref)

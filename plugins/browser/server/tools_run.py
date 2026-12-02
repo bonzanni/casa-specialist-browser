@@ -365,15 +365,17 @@ def _queue_next(binding: state.RunBinding) -> str:
     """The sentence on the request's next run, after asking for the turn that carries it on.
     In the specialist's own chat session no turn is asked for a request started there (the
     process already owns its every run): the next run is named, to carry on with. A request
-    whose own turns carry it on is still handed to a new turn from there, and nothing is said
-    of it to a session that may not drive it."""
+    whose own turns carry it on is still handed to a new turn from there (the operator's own
+    session cancelled a run of it), and its next run is named as theirs to carry on."""
     nxt = state.next_in_group(binding.request_group)
     if nxt is None:
         return ""
     if session.in_tree() and state.ref_in_tree(nxt):
         return copy_text.say("NEXT_QUEUED").format(run_id=nxt)
     continuation.queue(binding.binding_ref, nxt, "next_run")
-    return "" if session.in_tree() else copy_text.NEXT_QUEUED
+    if session.in_tree():
+        return copy_text.NEXT_BY_TURNS.format(run_id=nxt)
+    return copy_text.NEXT_QUEUED
 
 
 def _sites(client) -> dict[str, dict]:
@@ -798,6 +800,11 @@ def _continue_run_id(run_id: str, client_factory) -> str:
         untold = state.take_owed_ending(run_id) or not state.is_terminal(run_id)
         untold = untold and state.answer_of(run_id) is None     # v0.1.27: the operator has its answer
         state.mark_terminal(run_id)
+        if state.owner_gone_ended(run_id):
+            # the sweep ended it with its session gone: nobody was told, and nobody is owed
+            # a telling in a turn of its own. Why it ended is said each time it is asked
+            return " ".join([copy_text.ALREADY_FINISHED.format(state=final),
+                             copy_text.OWNER_GONE_ENDED, *lines])
         return " ".join([copy_text.ALREADY_FINISHED.format(state=final),
                          copy_text.ENDED_TELL if untold else copy_text.say("ENDED_TOLD"), *lines])
     # a run waiting for the sign-in code it asked its requester for is not driven
@@ -1589,6 +1596,8 @@ def _after_wait(run_id: str, binding: state.RunBinding, client) -> list[str]:
         closing = _closing(run_id, binding, runs, entry)
     if closing is not None and closing not in out:
         out.append(closing)
+    if entry["state"] in TERMINAL and state.owner_gone_ended(run_id):
+        out.append(copy_text.OWNER_GONE_ENDED)       # the sweep ended it, its session gone
     return out
 
 

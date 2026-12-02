@@ -178,6 +178,26 @@ def test_finishing_names_the_next_run(env, monkeypatch, in_tree):
         assert [b["run_ref"] for b in _continues(env)] == [r2]
 
 
+def test_cancelling_a_run_its_own_turns_carry_on_names_the_next_one(env, monkeypatch):
+    """The Fido the operator talks to cancels a run of a request started outside its chat
+    session: the request's next run is handed to a new turn, as ever, and the result says
+    whose it is."""
+    r1, r2 = admitted_run(env, n=2)
+    own = state.run_binding(r1).binding_ref
+    monkeypatch.setenv("CASA_SESSION_KIND", "main")
+    env.casa.requester["binding_ref"] = "casa-bind-" + "b" * 32
+    env.casa.calls.clear()
+    assert env.ok("run_cancel", run_id=r1) == (
+        f"Cancelled the run. The next run of this request is {r2}; it is carried on by its "
+        "own turns: leave it to them.")
+    assert copy_text.NEXT_BY_TURNS == (" The next run of this request is {run_id}; it is "
+                                       "carried on by its own turns: leave it to them.")
+    assert [(b["binding_ref"], b["run_ref"], b["reason"]) for b in _continues(env)] == \
+        [(own, r2, "next_run")]
+    # with no next run, nothing is added
+    assert env.ok("run_cancel", run_id=r2) == copy_text.CANCELLED
+
+
 @pytest.mark.parametrize("in_tree", [True, False])
 def test_finishing_says_who_reads_the_result(env, monkeypatch, in_tree):
     if in_tree:

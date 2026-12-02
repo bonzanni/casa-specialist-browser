@@ -22,7 +22,9 @@ What it holds:
   before any network call; Fido's own code never drives, wakes or tells a sealed request;
 * **files** issued to a run; **driving leases** (the process driving a run);
   **deliveries** deposited with Casa and what Casa said became of them, with
-  one current attempt per (run, file); the **notice cursor**.
+  one current attempt per (run, file); the **notice cursor**;
+* for a marked request, since when each run has been found without its owner
+  process, and which runs were ended for that.
 
 No token, payload, binding or secret is ever logged. Standard library only.
 """
@@ -119,6 +121,8 @@ CREATE TABLE IF NOT EXISTS answered (run_id TEXT PRIMARY KEY, reference TEXT NOT
 CREATE TABLE IF NOT EXISTS notice_batches (
     key TEXT PRIMARY KEY, body TEXT NOT NULL, first_seq INTEGER NOT NULL,
     last_seq INTEGER NOT NULL, count INTEGER NOT NULL, delivered INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS ownerless (run_id TEXT PRIMARY KEY, since REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS owner_gone_ended (run_id TEXT PRIMARY KEY, at REAL NOT NULL);
 """
 
 #: columns added after the first schema, added in place to an older database
@@ -967,6 +971,16 @@ def run_in_tree(run_id: str) -> bool:
     return bool(row and row[0])
 
 
+def tree_requests() -> set[str]:
+    """The keys of the marked requests."""
+    con = _connect()
+    try:
+        rows = con.execute("SELECT request_key FROM admissions WHERE tree = 1").fetchall()
+    finally:
+        con.close()
+    return {r[0] for r in rows}
+
+
 def ref_in_tree(run_ref: str) -> bool:
     """A continuation reference (a run id, `request:`, `intent:` or `admission:`) that names
     a marked request; False for one that names nothing."""
@@ -1102,7 +1116,8 @@ def take_lease(run_id: str) -> None:
 
 def own(run_id: str) -> None:
     """This process becomes the owner of the run's request: its lease (`take_lease`'s row) is
-    written for every run of that request that has not ended."""
+    written for every run of that request that has not ended, and none of them counts as
+    without an owner any more (`clear_ownerless`)."""
     pid = os.getpid()
     start = _start_time(pid) or ""
     with _tx() as con:
@@ -1111,6 +1126,9 @@ def own(run_id: str) -> None:
                     "ON o.request_group = i.request_group WHERE i.run_id = ? "
                     "AND o.run_id IS NOT NULL AND o.terminal = 0",
                     (pid, start, time.time(), run_id))
+        con.execute("DELETE FROM ownerless WHERE run_id IN (SELECT o.run_id FROM intents i "
+                    "JOIN intents o ON o.request_group = i.request_group WHERE i.run_id = ?)",
+                    (run_id,))
 
 
 def lease_written(run_id: str) -> float | None:
@@ -1133,6 +1151,44 @@ def owner_alive(run_id: str) -> bool:
     finally:
         con.close()
     return row is not None and bool(row[1]) and _start_time(row[0]) == row[1]
+
+
+# -- a marked run whose owner is gone ------------------------------------------------------
+# The sweep records when it first finds a marked run without a living owner, and ends the run
+# once that has lasted long enough (`continuation.end_ownerless`). A new owner clears the
+# record (`own`), so the time counts from the pass that first misses the last owner.
+
+def ownerless_since(run_id: str, now: float) -> float:
+    """Since when the run has been found without its owner: `now`, recorded, the first time."""
+    with _tx() as con:
+        con.execute("INSERT OR IGNORE INTO ownerless (run_id, since) VALUES (?, ?)",
+                    (run_id, now))
+        return con.execute("SELECT since FROM ownerless WHERE run_id = ?",
+                           (run_id,)).fetchone()[0]
+
+
+def clear_ownerless(run_id: str) -> None:
+    with _tx() as con:
+        con.execute("DELETE FROM ownerless WHERE run_id = ?", (run_id,))
+
+
+def put_owner_gone_ended(run_id: str, at: float) -> None:
+    """The run was ended because its owner had been gone too long."""
+    with _tx() as con:
+        con.execute("INSERT OR IGNORE INTO owner_gone_ended (run_id, at) VALUES (?, ?)",
+                    (run_id, at))
+        con.execute("DELETE FROM ownerless WHERE run_id = ?", (run_id,))
+
+
+def owner_gone_ended(run_id: str) -> bool:
+    """Whether the run was ended for its owner's absence (known for a day after it was)."""
+    con = _connect()
+    try:
+        row = con.execute("SELECT 1 FROM owner_gone_ended WHERE run_id = ?",
+                          (run_id,)).fetchone()
+    finally:
+        con.close()
+    return row is not None
 
 
 # -- wakes and touches ------------------------------------------------------------
@@ -1756,6 +1812,8 @@ def ended_requests(since: float, limit: int, now: float | None = None) -> list[t
                         [(r[0], now) for r in rows])
         con.execute("DELETE FROM ended_named WHERE at < ?", (since,))
         con.execute("DELETE FROM app_ended WHERE at < ?", (since,))
+        con.execute("DELETE FROM owner_gone_ended WHERE at < ?", (since,))
+        con.execute("DELETE FROM ownerless WHERE since < ?", (since,))
     return [(r[0], r[1]) for r in rows]
 
 

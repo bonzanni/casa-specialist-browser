@@ -198,6 +198,10 @@ ENDED_TELL = ("Nothing was driving it when it ended, so whoever asked has not he
 ENDED_TOLD = ("Whoever asked was already told how it ended: in a continuation turn your whole "
               "answer is exactly <silent/>.")
 RUN_ENDED = "The run has ended ({state})."
+#: after RUN_ENDED or ALREADY_FINISHED, for a run of the specialist's own chat session that
+#: the sweep ended because that session's process was gone
+OWNER_GONE_ENDED = ("It was ended because the session that was working on it had been closed "
+                    "for more than ten minutes. If the task is still wanted, start it again.")
 EARLIER_STEPS = "({n} earlier steps not shown.)"
 LAST_ANSWER = "The operator's last answer{ago}: {answer}. What happened: {receipt}"
 LIVE_IS_OPERATORS = "The live view is the operator's; it ends when they press Done."
@@ -217,6 +221,10 @@ ANSWER_UNCONFIRMED = ("Casa could not confirm that message reached the operator:
 ANSWERED_WITH_SOURCES = " Your answer went out with show_sources: never write it again."
 CANCELLED = "Cancelled the run."
 NEXT_QUEUED = " The next run of this request continues in a fresh turn."
+#: said in the specialist's own chat session after it cancelled a run of a request that its
+#: own turns carry on
+NEXT_BY_TURNS = (" The next run of this request is {run_id}; it is carried on by its own "
+                 "turns: leave it to them.")
 PAGE_CHANGED = "That handle is not on the page as last observed: observe again and use one it lists."
 STALLED = ("Nothing happened on this run during the last turn, so it has been stopped. Tell "
            "whoever asked in one or two plain lines what stopped it and what they can do (ask "
