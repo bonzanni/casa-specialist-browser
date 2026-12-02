@@ -245,6 +245,28 @@ def test_files_go_where_the_tool_says(env, monkeypatch, tmp_path, in_tree):
         assert not (handoff / "browser").exists()
 
 
+def test_the_tools_say_who_a_result_is_for():
+    """A tool's description is read in every session. Which of the delivering tools to call
+    is said by who receives the result, never by who the requester is (a helper's requester
+    is Fido itself); and a request's runs start without a tap, so `start_runs` promises none."""
+    import browser_server  # noqa: F401 — registers every tool
+    import tooling
+    said = {name: tooling.TOOLS[name]["description"]
+            for name in ("deliver_file", "show_sources", "handoff_files", "start_runs")}
+    assert said["deliver_file"] == (
+        "Send one of the run's files to the operator in Telegram, when the result is for the "
+        "operator; for a colleague, handoff_files.")
+    assert said["show_sources"].startswith(
+        "Send the operator your answer to an open-web question with its sources beneath it, as "
+        "one message, and finish the run, when the result is for the operator: answer is "
+        "exactly what you would have replied;")
+    assert said["start_runs"].startswith(
+        "Start one or more Casa Browser runs for this request in one call. Each run: mode ")
+    for name, description in said.items():
+        assert "requester" not in description and "assistant" not in description, name
+        assert "tap" not in description and "confirm" not in description, name
+
+
 @pytest.mark.parametrize("in_tree", [True, False])
 def test_sources_post_for_the_operator(env, monkeypatch, in_tree):
     if in_tree:

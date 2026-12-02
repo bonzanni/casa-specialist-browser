@@ -524,8 +524,9 @@ def test_the_operator_sees_the_sources_once():
                       "the sources numbered in the order you rely on them, and "
                       "`expectation_status` as for `run_finish`): Casa posts them to the operator as one "
                       "message, the links beneath the answer, and the call finishes the run; "
-                      "then end your turn as its result says, and never send that answer "
-                      "again.") == 1
+                      "then do what its result says, and never send that answer again.") == 1
+    # the result may name the next run of the task: it is not an order to end
+    assert "then end your turn as its result says" not in para
     assert para.count("When it is for a colleague, list them in your result, numbered, each by "
                       "site and page title.") == 1
     assert "When a specialist asked" not in para
@@ -603,16 +604,58 @@ def test_a_first_turn_says_what_is_happening_now():
     reported a wait. Outside the specialist's own chat session several results that end a
     first turn do not say which line to end with: a first turn says in plain words what is
     happening, names a wait only when a result says what the run waits for, and never hides a
-    failure behind the silence marker."""
+    failure behind the silence marker. The rule is for a result that says to end the turn: a
+    result that says to call `run_wait` is not one, and the turn goes on."""
     seven = _sections()["7"]
-    rule = ("In a first (delegated) turn, unless a result says to end with the silence marker, "
+    rule = ("When a result tells you to end a first (delegated) turn and does not say with what, "
             "end with one line saying in plain words what is happening now (\"Opening CNN now.\", "
-            "\"Reading your payslip portal.\"), or, when a result says what the run waits for "
-            "(the operator's answer, a code), that; never claim a wait, a delay or a start-up that "
+            "\"Reading your payslip portal.\"), or what that result says the run waits for "
+            "(the operator's answer, a code); never claim a wait, a delay or a start-up that "
             "no result reported, and never use the silence marker to hide a failure.")
     assert seven.count(rule) == 1
     assert ("When a result tells you to end your turn, end it as that result says. " + rule) in seven
     assert "end with one line saying what the run waits for, unless" not in seven
+    assert "In a first (delegated) turn, unless a result says" not in seven
+
+
+def test_a_task_of_several_runs_is_carried_through():
+    """One run is driven at a time, and a result that names the next run of the task is
+    followed: neither "one run" nor a posted answer ends a task that has a run left."""
+    seven = _sections()["7"]
+    assert seven.strip().startswith(
+        "Drive one run at a time, and what the task asks is yours to carry through: when a "
+        "result names the next run of your task, carry that one on too. Stop working on a run "
+        "only when it is done or truly blocked, or when a result tells you to end your turn.")
+    assert "A turn drives one run" not in DOCTRINE.read_text("utf-8")
+
+
+def test_a_code_that_comes_back_is_entered_as_its_result_says():
+    """The one who enters a sign-in code may be the one carrying the run on: the result of
+    `run_login_code` says what to do, and only a code passed on to another turn is answered
+    with that one line."""
+    five = _sections()["5"]
+    assert five.count("When a message brings back a sign-in code for a run (its run, request and "
+                      "code), call `run_login_code` with exactly those and do what its result "
+                      "says; when it only says the code was passed on, reply with that one "
+                      "line. Never repeat a code in a reply.") == 1
+    assert "reply with the one line its result gives" not in five
+
+
+def test_a_chosen_option_comes_with_the_answer():
+    six = _sections()["6"]
+    assert six.count("A chosen option arrives with their answer: select it on the page, and the "
+                     "submit is asked again.") == 1
+    assert "arrives in the continuation" not in six
+
+
+def test_a_confirmation_picture_goes_only_to_the_operator():
+    """A task whose result is for a colleague sends the operator no file: the picture of a
+    confirmation page is sent only when the result is for the operator."""
+    nine = _sections()["9"]
+    assert nine.count("When it shows an outcome worth seeing (an order or booking confirmation) "
+                      "and the result is for the operator, send it with `show_screenshot`; its "
+                      "caption says only what the picture is (\"The order confirmation\"), never "
+                      "the outcome.") == 1
 
 
 def test_an_answer_read_on_the_page_is_stated_plainly():

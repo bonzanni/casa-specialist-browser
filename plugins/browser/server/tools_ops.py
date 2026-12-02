@@ -676,8 +676,8 @@ def _report(client, binding, file_id: str, delivery_id: str, outcome: str) -> No
                     "outcome": outcome}, control=True)
 
 
-@tool("deliver_file", "Send one of the run's files to the operator in Telegram (when the "
-      "requester is the operator's assistant).",
+@tool("deliver_file", "Send one of the run's files to the operator in Telegram, when the "
+      "result is for the operator; for a colleague, handoff_files.",
       obj(run_id=ID, file_id=ID, caption=text(200, 0)), slot="file")
 def deliver_file(args: dict, delivery) -> str:
     run_id, file_id = args["run_id"], args["file_id"]
@@ -809,8 +809,8 @@ def _finish_answered(binding, client, run_id: str, finish: dict, ended: bool, n:
 
 
 @tool("show_sources", "Send the operator your answer to an open-web question with its sources "
-      "beneath it, as one message, and finish the run (when the requester is the operator's "
-      "assistant): answer is exactly what you would have replied; source_ids are 1-8 source ids "
+      "beneath it, as one message, and finish the run, when the result is for the operator: "
+      "answer is exactly what you would have replied; source_ids are 1-8 source ids "
       "from observations or run_fetch, in the order you rely on them; expectation_status as for run_finish.",
       obj(run_id=ID, answer=text(MAX_ANSWER),
           source_ids={"type": "array", "items": ID, "minItems": 1, "maxItems": 8},

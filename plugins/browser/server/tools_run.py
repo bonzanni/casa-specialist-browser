@@ -529,11 +529,11 @@ RUN_ITEM = obj(["mode", "sites", "task_kind", "task_text", "result_expectation"]
 
 
 @tool("start_runs",
-      "Start one or more Casa Browser runs for this request in one call, so the operator "
-      "confirms them with one tap. Each run: mode (account for the operator's registered "
-      "sites, open_web for public reading), its sites, a short task kind, the exact task "
-      "and what a correct result looks like; an open_web run whose task gives an exact "
-      "https address also takes it as start_url, and opens there.",
+      "Start one or more Casa Browser runs for this request in one call. Each run: mode "
+      "(account for the operator's registered sites, open_web for public reading), its "
+      "sites, a short task kind, the exact task and what a correct result looks like; an "
+      "open_web run whose task gives an exact https address also takes it as start_url, and "
+      "opens there.",
       obj(runs={"type": "array", "minItems": 1, "maxItems": 8, "items": RUN_ITEM}))
 def start_runs(args: dict) -> str:
     bound = continuation.check_turn_bound(None)
