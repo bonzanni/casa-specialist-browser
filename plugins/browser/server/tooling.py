@@ -23,7 +23,10 @@ A process that serves several calls at once (the specialist's own chat session)
 runs each on its own thread: the thread holds `LOCK` for the whole call, so the
 plugin's code still runs on one thread at a time, and only `pause` lets go of
 it. What belongs to one call (its notes, its picture, its run's count, its
-cancel signal) is kept per thread.
+cancel signal, the run it serves) is kept per thread.
+
+In that session a result that is being written for the run its call served
+opens with what the operator has answered since the last one (`result_head`).
 """
 from __future__ import annotations
 
@@ -46,6 +49,9 @@ calls_made = 0
 MAX_RESULT_CHARS = 48_000
 #: held for the whole of every tool call that a thread serves, once; only `pause` lets go
 LOCK = threading.RLock()
+#: run id -> the lines its next result opens with (what the operator answered); the module
+#: that knows the answers sets it when it is imported, as tools register themselves
+result_head: Callable[[str], list[str]] | None = None
 
 
 class _Call(threading.local):
@@ -64,6 +70,8 @@ class _Call(threading.local):
         self.progress = None
         #: the run this call serves (`serve`), until the call ends
         self.run: str | None = None
+        #: whether this call's result tells that run's answers
+        self.tells = True
 
 
 _CALL = _Call()
@@ -114,9 +122,12 @@ def has_progress() -> bool:
     return _CALL.progress is not None
 
 
-def serve(run_id: str) -> None:
-    """The call this thread is answering serves this run, from now until the call ends."""
-    _CALL.run = run_id
+def serve(run_id: str, *, tells: bool = True) -> None:
+    """The call this thread is answering serves this run, from now until the call ends.
+    `tells`: its result opens with what the operator has answered for the run; not so for a
+    call that may come from someone who is not carrying the run on, and whose result must not
+    use up an answer the one who does still needs."""
+    _CALL.run, _CALL.tells = run_id, tells
     _SERVED[threading.get_ident()] = run_id
 
 
@@ -131,7 +142,7 @@ def in_flight(run_id: str) -> bool:
 
 
 def _served_no_more() -> None:
-    _CALL.run = None
+    _CALL.run, _CALL.tells = None, True
     _SERVED.pop(threading.get_ident(), None)
 
 
@@ -337,19 +348,20 @@ def _answer(name: str, arguments) -> tuple[str, bool]:
         else:
             text_ = spec["fn"](arguments, delivery)
         if _stopped(arguments):
-            return _finish(spec, delivery, copy_text.STOPPED, False, ending=False)
+            return _finish(spec, delivery, copy_text.say("STOPPED"), False, ending=False)
         return _finish(spec, delivery, text_, False)
     except ToolError as exc:
         if _stopped(arguments):
-            return _finish(spec, delivery, copy_text.STOPPED, False, ending=False)
+            return _finish(spec, delivery, copy_text.say("STOPPED"), False, ending=False)
         return _finish(spec, delivery, exc.text, True)
     except BaseException as exc:  # noqa: BLE001 — a fixed sentence, never the text
         if isinstance(exc, (KeyboardInterrupt, SystemExit, Cancelled)):
             raise                       # no result: the process ends, or the caller let go
-        if (isinstance(exc, Refused) and exc.text == copy_text.STOPPED) or _stopped(arguments):
+        if ((isinstance(exc, Refused) and exc.text == copy_text.say("STOPPED"))
+                or _stopped(arguments)):
             # refused before any app call (the seal of the operator's Stop), or the call the Stop cut: the
             # Stop's own classification keeps the run's ending, not this call
-            return _finish(spec, delivery, copy_text.STOPPED, False, ending=False)
+            return _finish(spec, delivery, copy_text.say("STOPPED"), False, ending=False)
         if (isinstance(exc, AppError) and exc.code == "interrupted"
                 and isinstance(arguments.get("run_id"), str)):
             # the app answered that this run was interrupted; this turn has heard it
@@ -390,10 +402,34 @@ def _stopped(arguments: dict) -> bool:
         return False
 
 
+def _answers_head(spec: dict, delivery: "Delivery | None", stopped: bool) -> list[str]:
+    """What the operator has answered for the run this call served, for the top of its
+    result; the answers are marked told here, as the result is written, and nowhere else.
+    Nothing, and nothing marked, for a call that served no run of the specialist's own chat
+    session, for the stopped sentence, for a receipt Casa itself parses, for a tool that
+    deposits (Casa replaces that result when it withholds the deposit) and for a call whose
+    result is not the one that tells (`serve`). A store that cannot be read costs the call
+    nothing: the answer is told by the next one."""
+    run = _CALL.run
+    if (result_head is None or run is None or not _CALL.tells or stopped
+            or delivery is not None or spec.get("receipt")):
+        return []
+    try:
+        return result_head(run)
+    except Exception:  # noqa: BLE001
+        return []
+
+
 def _finish(spec: dict, delivery: "Delivery | None", text_: str, is_error: bool, *,
             ending: bool = True) -> tuple[str, bool]:
+    cancel = _CALL.cancel
+    if cancel is not None and cancel.is_set():
+        # the caller has let go, whether or not the call ever waited: nothing is answered,
+        # so nothing is told
+        raise Cancelled()
     notes = _CALL.notes
-    if text_ == copy_text.STOPPED:
+    stopped = text_ == copy_text.say("STOPPED")
+    if stopped:
         notes.clear()                   # nothing more for this call: the operator's Stop says it
         _CALL.image = None
     if len(text_) > MAX_RESULT_CHARS and not spec.get("receipt"):
@@ -401,6 +437,9 @@ def _finish(spec: dict, delivery: "Delivery | None", text_: str, is_error: bool,
     if notes and not spec.get("receipt"):
         text_ = "\n".join([text_, *notes])
     notes.clear()
+    head = _answers_head(spec, delivery, stopped)
+    if head:
+        text_ = "\n".join([*head, text_])
     if delivery is not None:
         text_ = delivery.envelope(text_)
     last = spec.get("ending") if ending else None

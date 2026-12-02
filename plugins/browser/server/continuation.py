@@ -136,7 +136,9 @@ def require_binding(run_id: str, *, operators: bool = False) -> state.RunBinding
     In the specialist's own chat session a marked run is accepted whoever of the session
     calls (each is the same role serving the same operator). The call then claims the run's
     request for this process (`state.own`) and is recorded as serving the run
-    (`tooling.serve`). Nothing is written for a refused call or for an unmarked run."""
+    (`tooling.serve`): its result tells what the operator answered, unless the call is one
+    that may act on any run (`operators`), which need not come from whoever carries this one
+    on. Nothing is written for a refused call or for an unmarked run."""
     binding = state.run_binding(run_id)
     if binding is None:
         raise Refused(copy_text.UNKNOWN_RUN)
@@ -151,7 +153,7 @@ def require_binding(run_id: str, *, operators: bool = False) -> state.RunBinding
         raise Refused(copy_text.NOT_YOUR_RUN)
     if ours:
         state.own(run_id)
-        tooling.serve(run_id)
+        tooling.serve(run_id, tells=not operators)
     return binding
 
 
@@ -159,7 +161,7 @@ def refuse_if_stopped(run_id: str) -> None:
     """A run of a request the operator stopped is not driven, asked about or told by
     any call — refused before the turn bound, the binding and any app call."""
     if state.run_stopped(run_id):
-        raise Refused(copy_text.STOPPED)
+        raise Refused(copy_text.say("STOPPED"))
 
 
 def ref_stopped(run_ref: str) -> bool:

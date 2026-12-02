@@ -29,6 +29,7 @@ import copy_text
 import deliveries
 import files
 import pairing
+import session
 import state
 import tooling
 import wire
@@ -441,7 +442,9 @@ def _apply_owned(ans: state.AnswerTap, client) -> str | None:
 def resume_answers(run_id: str) -> None:
     """Every answer of the run left `in_progress` is posted again with its exact body (plugin
     code, no model; `_prelude`), by whichever process holds its claim; each one
-    settled is noted on the current result."""
+    settled is noted on the current result. In the specialist's own chat session nothing is
+    noted: there a result opens with what the operator answered, written in one place
+    (`answers.head`)."""
     pending = state.answers_in_progress(run_id)
     if not pending:
         return
@@ -451,6 +454,8 @@ def resume_answers(run_id: str) -> None:
             receipt = _apply_owned(ans, client)
         except Exception:  # noqa: BLE001 — retried at the next call
             receipt = None
+        if session.in_tree():
+            continue
         if receipt is None:
             tooling.note(copy_text.ANSWER_IN_PROGRESS)
         else:

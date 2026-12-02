@@ -5,7 +5,12 @@ is ever built from text the app or Casa sent.
 (Named `copy_text`, not `copy`: this directory is the first entry of the
 server's `sys.path`, and a module named `copy` would replace the standard
 library's for every module that imports it.)
+
+Some sentences tell a turn how to end. In the specialist's own chat session
+nothing ends its turn to be continued later, so those sentences have a second
+form there (`TREE_FORM`), and the code that says one reads it through `say`.
 """
+import session
 
 APP_OLDER = "Casa Browser needs updating before Fido can browse."
 APP_NEWER = "Fido needs updating before it can use this Casa Browser."
@@ -139,6 +144,16 @@ PLAN_TOO_LONG = ("That plan cannot go on a question: it must be plain text (no t
                  "control characters) and fit six messages. Nothing was done; shorten it.")
 APPROVED_PLAN = "The operator approved this plan with one Yes:\n{plan}"
 POST_CARD_FIRST = "Post the question first: post_question."
+#: how a wait in the specialist's own chat session closes while the run still holds
+WAIT_AGAIN = ("The run waits for the operator. Call run_wait again: it returns when they have "
+              "acted.")
+WAIT_QUEUED = ("Casa Browser runs one browsing task at a time and this one waits its turn. Call "
+               "run_wait again: it returns when it starts.")
+WAIT_OWN_FIRST = ("This run starts when run {run_id} of the same request has ended: carry on "
+                  "with that one first.")
+WAIT_BLOCKED = ("This run waits behind another browsing task (run {run_id}), whose helper has "
+                "made no browser call for {minutes} minutes. End now and say exactly that in "
+                "your result: Fido checks who is carrying that task on.")
 SEND_LINK_FIRST = "Send the live-view link first (request_live_view)."
 UNKNOWN_RUN = "Fido has no record of that run."
 NOT_YOUR_RUN = "That run belongs to another request."
@@ -506,3 +521,32 @@ CODE_WAITING = ("This run is waiting for the sign-in code you asked for. End you
                 "your whole answer is exactly <silent/>.")
 CODE_NEVER_CAME = ("The sign-in code you asked for did not come in 10 minutes. Offer the login "
                    "live view (request_live_view, purpose login).")
+
+
+# -- the same sentence in the specialist's own chat session ------------------------------------
+#: name -> what that sentence says in the specialist's own chat session, where a call waits
+#: for the operator and no turn ends to be continued
+TREE_FORM = {
+    "QUESTION_OPEN": ("The operator's question about this is open. Call run_wait: it returns "
+                      "when they have answered."),
+    "QUESTION_UNCONFIRMED": ("The operator's question is still being delivered. Call run_wait "
+                             "again."),
+    "ANSWER_IN_PROGRESS": ("The operator answered the question; Casa Browser is finishing it. "
+                           "Call run_wait: it returns with what happened."),
+    "LIVE_WAITING": ("The operator has the live view. Call run_wait: it returns when they have "
+                     "pressed Done, or when the view has expired unopened."),
+    "LIVE_UNSENT": ("The live-view button did not reach the operator, and it cannot be sent "
+                    "again while the run waits for them: send one progress line saying the live "
+                    "view waits for them on Casa Browser's page, then call run_wait."),
+    "STOPPED": ("The operator stopped this browsing themselves and has been told. Make no more "
+                "calls for it. End now; your result is one line saying they stopped it."),
+}
+
+
+def say(name: str) -> str:
+    """The sentence `name` as this session says it: its form for the specialist's own chat
+    session when the process serves that session and the sentence has one, else the
+    sentence itself."""
+    if session.in_tree() and name in TREE_FORM:
+        return TREE_FORM[name]
+    return globals()[name]

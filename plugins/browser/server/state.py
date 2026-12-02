@@ -133,7 +133,8 @@ _ADDED_COLUMNS = (("deliveries", "deposited_at", "REAL NOT NULL DEFAULT 0"),
                   ("taps", "receipt", "TEXT"), ("taps", "owner_pid", "INTEGER"),
                   ("taps", "owner_start", "TEXT"), ("taps", "owner_at", "REAL"),
                   ("taps", "settled_at", "REAL"),
-                  ("admissions", "tree", "INTEGER NOT NULL DEFAULT 0"))
+                  ("admissions", "tree", "INTEGER NOT NULL DEFAULT 0"),
+                  ("taps", "told", "INTEGER NOT NULL DEFAULT 0"))
 
 #: The schema's version is derived from its text, so any edit to the schema (a new table, a new
 #: added column) migrates an older database in place on its next connection. A hand-kept number can
@@ -163,6 +164,7 @@ class SettledAnswer(NamedTuple):
     payload: dict
     receipt: str
     settled_at: float | None        # None on a row settled before this was recorded
+    hash: str
 
 
 class CardGroup(NamedTuple):
@@ -465,17 +467,46 @@ def finish_answer(tap_hash: str, receipt: str, *, card_stays_open: bool = False)
     return receipt
 
 
+_SETTLED_COLS = "t.kind, t.payload, t.receipt, t.settled_at, t.hash"
+
+
+def _settled(row) -> SettledAnswer:
+    return SettledAnswer(row[0], json.loads(row[1]), row[2], row[3], row[4])
+
+
 def last_settled_answer(run_id: str) -> SettledAnswer | None:
     """The run's newest answer settled with a receipt (its `taps` row, by its card's order)."""
     con = _connect()
     try:
-        row = con.execute("SELECT t.kind, t.payload, t.receipt, t.settled_at "
+        row = con.execute(f"SELECT {_SETTLED_COLS} "
                           "FROM taps t JOIN cards c ON c.grp = t.grp WHERE c.run_id = ? "
                           "AND t.progress = 'done' ORDER BY c.seq DESC LIMIT 1",
                           (run_id,)).fetchone()
     finally:
         con.close()
-    return None if row is None else SettledAnswer(row[0], json.loads(row[1]), row[2], row[3])
+    return None if row is None else _settled(row)
+
+
+def untold_answers(run_id: str) -> list[SettledAnswer]:
+    """The run's answers that are settled and that no result has told yet, oldest first. An
+    answer is told in the specialist's own chat session only: elsewhere none is ever marked."""
+    con = _connect()
+    try:
+        rows = con.execute(f"SELECT {_SETTLED_COLS} "
+                           "FROM taps t JOIN cards c ON c.grp = t.grp WHERE c.run_id = ? "
+                           "AND t.progress = 'done' AND t.told = 0 "
+                           "ORDER BY t.settled_at, c.seq", (run_id,)).fetchall()
+    finally:
+        con.close()
+    return [_settled(r) for r in rows]
+
+
+def mark_answers_told(hashes: list[str]) -> None:
+    """A result that is being written tells these answers: none of them is told again."""
+    if not hashes:
+        return
+    with _tx() as con:
+        con.executemany("UPDATE taps SET told = 1 WHERE hash = ?", [(h,) for h in hashes])
 
 
 def answers_in_progress(run_id: str) -> list[AnswerTap]:
@@ -1070,6 +1101,16 @@ def own(run_id: str) -> None:
                     "ON o.request_group = i.request_group WHERE i.run_id = ? "
                     "AND o.run_id IS NOT NULL AND o.terminal = 0",
                     (pid, start, time.time(), run_id))
+
+
+def lease_written(run_id: str) -> float | None:
+    """When the run's lease was last written, or None for a run with none."""
+    con = _connect()
+    try:
+        row = con.execute("SELECT taken_at FROM leases WHERE run_id = ?", (run_id,)).fetchone()
+    finally:
+        con.close()
+    return None if row is None else row[0]
 
 
 def owner_alive(run_id: str) -> bool:

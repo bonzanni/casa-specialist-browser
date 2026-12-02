@@ -280,6 +280,22 @@ def test_a_run_is_driven_only_the_way_it_started(env, monkeypatch):
     assert {r["state"] for r in env.app.runs.values()} == {"queued"}
 
 
+def test_a_reference_that_names_no_request_is_not_left_to_turns(env, monkeypatch):
+    """In the specialist's own chat session a run is named by its id. A reference to a request
+    this plugin has no record of gets that answer too: nothing carries on what it names."""
+    _session(monkeypatch, True)
+    env.app.calls.clear()
+    env.casa.calls.clear()
+    for ref in ("request:nope", "intent:nope", "admission:nope"):
+        assert env.ok("continue_run", run_ref=ref) == copy_text.NAME_THE_RUN, ref
+    assert env.app.calls == [] and env.casa.calls == []
+    # outside it such a reference is answered as it was
+    _session(monkeypatch, False)
+    assert env.ok("continue_run", run_ref="request:nope").split("\n")[0] == \
+        copy_text.ADMISSION_UNKNOWN
+    assert env.ok("continue_run", run_ref="intent:nope").split("\n")[0] == copy_text.UNKNOWN_RUN
+
+
 def test_a_refused_call_leaves_the_other_kinds_run_as_it_was(env, monkeypatch):
     _session(monkeypatch, False)
     r1, r2 = admitted_run(env, n=2)
