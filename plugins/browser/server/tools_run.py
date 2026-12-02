@@ -1611,10 +1611,11 @@ def _wait_in_tree(run_id: str, binding: state.RunBinding, client, max_wait_s: in
     return "\n".join(_after_wait(run_id, binding, client))
 
 
-@tool("run_wait", "Wait for the run's state to change or new steps to arrive. A run that is "
-      "working is waited on up to max_wait_s seconds (at most 55); a run that waits for the "
-      "operator may be waited on until they act. The result says what to do next.", obj(run_id=ID, max_wait_s={"type": "integer", "minimum": 1,
-                                                            "maximum": 55}))
+@tool("run_wait",
+      "Wait for the run's state to change or new steps to arrive: up to max_wait_s seconds "
+      "(at most 55); in your own chat session, a run that waits for the operator is waited on "
+      "until they act. The result says what to do next.",
+      obj(run_id=ID, max_wait_s={"type": "integer", "minimum": 1, "maximum": 55}))
 def run_wait(args: dict) -> str:
     _driving()
     run_id = args["run_id"]

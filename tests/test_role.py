@@ -598,15 +598,21 @@ def test_a_pairing_is_answered_with_its_sentence_alone():
                           "\"the setup tool returned\".") == 1
 
 
-def test_how_a_first_turn_ends_is_said_by_the_result():
-    """The doctrine is also read by a helper of the specialist's own chat session, which has
-    no first turn: how a turn ends is said by the result that ends it. The results that end a
-    first turn outside that session say which line it ends with."""
+def test_a_first_turn_says_what_is_happening_now():
+    """Not "The browser is still starting up; I'm waiting for it to open CNN." when no result
+    reported a wait. Outside the specialist's own chat session several results that end a
+    first turn do not say which line to end with: a first turn says in plain words what is
+    happening, names a wait only when a result says what the run waits for, and never hides a
+    failure behind the silence marker."""
     seven = _sections()["7"]
-    assert "In a first (delegated) turn" not in seven
+    rule = ("In a first (delegated) turn, unless a result says to end with the silence marker, "
+            "end with one line saying in plain words what is happening now (\"Opening CNN now.\", "
+            "\"Reading your payslip portal.\"), or, when a result says what the run waits for "
+            "(the operator's answer, a code), that; never claim a wait, a delay or a start-up that "
+            "no result reported, and never use the silence marker to hide a failure.")
+    assert seven.count(rule) == 1
+    assert ("When a result tells you to end your turn, end it as that result says. " + rule) in seven
     assert "end with one line saying what the run waits for, unless" not in seven
-    import copy_text
-    assert "a first turn ends with one short line" in copy_text.CONFIRMATION_LINE
 
 
 def test_an_answer_read_on_the_page_is_stated_plainly():
@@ -662,7 +668,7 @@ def test_the_doctrine_never_orders_a_turns_end_by_itself():
     """What to do after a tool call is said by that call's result: outside the section that
     says so, every sentence that says to end the turn names the result that tells it to."""
     sentences = re.split(r"(?<=[.!?])\s+", _outside_where_you_are_working())
-    ordering = [s for s in sentences if "end your turn" in s.lower()]
+    ordering = [s for s in sentences if re.search(r"(?i)end (your|the|a) turn", s)]
     assert ordering, "the doctrine still says to end a turn when a result says so"
     for sentence in ordering:
         assert "result" in sentence, sentence
