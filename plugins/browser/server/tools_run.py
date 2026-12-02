@@ -58,6 +58,10 @@ BLOCKER_QUIET_S = 660.0
 DELIVERY_POLL_S = 10.0
 #: reads of the app that may fail one after the other before a wait ends with the failure
 READ_TRIES = 3
+#: a question whose card lapsed unanswered this recently is still waited on while the app lists
+#: it: the app lapses a question within its 30 s sweep of the hour, and its hour starts a little
+#: before the card's
+LAPSE_GRACE_S = 90.0
 EVENTS_SHOWN = 20
 SAFE_INT = 2 ** 53 - 1
 #: Casa's `run_admission` limits
@@ -657,6 +661,8 @@ def question_notes(run_id: str, question_id: str, now: float) -> list[str]:
             in_flight = True
     if in_flight:
         return [copy_text.say("QUESTION_UNCONFIRMED")]
+    if session.in_tree() and _lapsing(run_id, question_id, now):
+        return []                       # the app is about to lapse it: the closing line waits
     if lost:
         return [copy_text.CARD_FORGOTTEN if lost == "forgotten" else copy_text.QUESTION_WITHHELD]
     return [copy_text.QUESTION_WAITING]
@@ -1486,6 +1492,16 @@ def _card_status(run_id: str, entry: dict, now: float) -> str | None:
     return state.card_delivery_status(card.group)
 
 
+def _lapsing(run_id: str, question_id: str | None, now: float) -> bool:
+    """The run's latest question card, delivered for this question, lapsed unanswered less
+    than `LAPSE_GRACE_S` ago: while the app still lists the question it is about to lapse it,
+    and a card posted now would be a second one for a question about to end."""
+    card = state.expired_card(run_id, now, "question")
+    return (card is not None and state.card_question(card.group) == question_id
+            and now - card.expires_at < LAPSE_GRACE_S
+            and state.card_delivery_status(card.group) == "delivered")
+
+
 def _retire_forgotten_card(run_id: str, entry: dict) -> None:
     """Casa keeps a card's buttons in memory, so a card it delivered before it restarted takes
     no tap, and Casa then answers `unknown` for its deposit. As a wait on a question begins,
@@ -1553,7 +1569,9 @@ def _closing(run_id: str, binding: state.RunBinding, runs: dict[str, dict],
         return (_own_first(run_id, binding, runs) or _blocked(run_id, binding, runs)
                 or copy_text.WAIT_QUEUED)
     if st == "waiting_approval":
-        shown = _card_status(run_id, entry, time.time()) in ("delivered", "pending")
+        now = time.time()
+        shown = (_card_status(run_id, entry, now) in ("delivered", "pending")
+                 or _lapsing(run_id, entry.get("pending_question"), now))
         return copy_text.WAIT_AGAIN if shown else copy_text.POST_CARD_FIRST
     if st == "waiting_live":
         # the app takes no second request for a view while the run waits for the first

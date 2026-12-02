@@ -218,6 +218,50 @@ def test_a_lapsed_question_ends_the_wait(tree, pipe):
         "#1 question_lapsed: The question lapsed after an hour."]
 
 
+def _card_lapsed(run: str, ago: float) -> None:
+    """The run's question card as if its hour had passed `ago` seconds back."""
+    with state._tx() as con:
+        con.execute("UPDATE cards SET expires_at = ? WHERE run_id = ? AND purpose = 'question'",
+                    (time.time() - ago, run))
+
+
+def test_a_card_whose_hour_just_passed_is_waited_with_until_the_app_lapses_it(tree, pipe):
+    """The app lapses a question within its sweep of the hour, a few seconds after the card's
+    hour: in those seconds the question is not posted again (the operator would get a second
+    card for a question about to end); the wait goes on until the app has lapsed it."""
+    run, qid, _ = with_card(tree)
+    _card_lapsed(run, 1)
+    cards_before = len([d for d in tree.casa.deposits if d["slot"] == "card"])
+    # a call with no progress token returns at max_wait_s, in the seconds before the app lapses it
+    assert tree.ok("run_wait", run_id=run, max_wait_s=1).split("\n") == [
+        f"Run {run}: waiting_approval.", *TASK, copy_text.WAIT_AGAIN]
+    srv = pipe()
+    waiting = srv.ask("run_wait", run_id=run, max_wait_s=1)
+    assert srv.waits(waiting, 1.5)               # the app still lists the question
+    tree.app.questions[qid]["state"] = "lapsed"
+    tree.app.add_event(run, "question_expired",
+                       text_masked="The question expired unanswered; nothing was done.")
+    tree.app.set_state(run, "running")
+    text = srv.text(waiting)
+    assert text.split("\n") == [
+        f"Run {run}: running.", *TASK, "Recent steps:",
+        "#1 question_expired: The question expired unanswered; nothing was done."]
+    assert copy_text.POST_CARD_FIRST not in text and copy_text.QUESTION_WAITING not in text
+    assert "post_question" not in text
+    assert len([d for d in tree.casa.deposits if d["slot"] == "card"]) == cards_before
+
+
+def test_a_card_lapsed_past_the_grace_is_posted_again(tree):
+    """An app that has not lapsed the question well after the card's hour is not waited on."""
+    run, _, _ = with_card(tree)
+    _card_lapsed(run, tools_run.LAPSE_GRACE_S + 1)
+    started = time.monotonic()
+    lines = tree.ok("run_wait", run_id=run, max_wait_s=30).split("\n")
+    assert time.monotonic() - started < 0.5
+    assert lines == [f"Run {run}: waiting_approval.", *TASK, copy_text.QUESTION_WAITING,
+                     copy_text.POST_CARD_FIRST]
+
+
 # -- nothing in front of the operator ------------------------------------------------------
 
 def test_it_returns_at_once_without_a_card(tree):
