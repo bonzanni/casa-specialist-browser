@@ -191,8 +191,6 @@ ADMISSION_ENDED = "That request already ended ({status})."
 ADMISSION_BUSY = "That request is already being started; check again shortly."
 SUBMIT_PARTIAL = ("Started {done} of {total} run(s); the rest are recorded and continue "
                   "later.")
-#: in the specialist's own chat session, a batch of which no run could be created
-NONE_STARTED = "None of the {total} run(s) could be started. Say so in your result."
 ALREADY_FINISHED = "That run has already ended ({state})."
 #: an ending nothing told yet / one already told
 ENDED_TELL = ("Nothing was driving it when it ended, so whoever asked has not heard: tell them "
@@ -578,10 +576,11 @@ TREE_FORM = {
                      "one line saying you still need it."),
     "ENDED_TOLD": "Whoever gave you the task was already told how it ended.",
     "NEXT_QUEUED": " The next run of this request is {run_id}: carry on with it.",
-    # nothing there creates the missing runs later (no turn is ever asked for the request)
-    "SUBMIT_PARTIAL": ("Started {done} of {total} run(s): {ids}. The others could not be "
-                       "started. Carry on with run {first}, and say in your result which part "
-                       "of the task was not started."),
+    # a request that did not fully start is not marked: its own turns carry it on, and the
+    # session that started it is refused on its runs (`DRIVEN_BY_TURNS`)
+    "SUBMIT_PARTIAL": ("Started {done} of {total} run(s); the rest are recorded. This task "
+                       "now carries on by itself in Casa's own turns: make no more calls for "
+                       "it, and say in your result that it carries on by itself."),
     "ANSWER_UNCONFIRMED": ("Casa could not confirm that message reached the operator: say in "
                            "your result that your answer may not have reached them and that "
                            "they can ask again, and never repeat the answer."),

@@ -249,16 +249,18 @@ def test_the_tools_say_who_a_result_is_for():
     """A tool's description is read in every session. Which of the delivering tools to call
     is said by who receives the result, never by who the requester is (a helper's requester
     is Fido itself); and a request's runs start without a tap, so `start_runs` promises none.
-    Outside the specialist's own chat session `handoff_files` hands over only to a specialist
-    that asked, so the advice to use it says that its result tells when it cannot."""
+    `deliver_file` states where a colleague's file goes as a rule that holds for every reader:
+    `handoff_files` takes it in the specialist's own chat session, and outside it only for a
+    request that came from that colleague; a file nobody can be handed is said in the result."""
     import browser_server  # noqa: F401 — registers every tool
     import tooling
     said = {name: tooling.TOOLS[name]["description"]
             for name in ("deliver_file", "show_sources", "handoff_files", "start_runs")}
     assert said["deliver_file"] == (
         "Send one of the run's files to the operator in Telegram, when the result is for the "
-        "operator; for a result a colleague asked for, hand files over with handoff_files (its "
-        "result says when it cannot).")
+        "operator. A colleague's file goes through handoff_files: always in your own chat "
+        "session, elsewhere only when the request came directly from that colleague. When "
+        "whoever a file is for cannot receive it, say so in your result.")
     assert said["show_sources"].startswith(
         "Send the operator your answer to an open-web question with its sources beneath it, as "
         "one message, and finish the run, when the result is for the operator: answer is "

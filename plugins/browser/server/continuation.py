@@ -579,9 +579,10 @@ def _app_says_ended(client, request_key: str, now: float) -> bool:
     from the app itself (`GET /v1/runs/{run}`, once per run: an end is final) and must all be
     in a terminal state. Plugin state's own end flags are written from several inferences (a
     run's absence from a listing among them), and a card must never lose its Stop while a run
-    goes on; any read that fails names nothing this pass. A request none of whose runs could
-    be created (`state.end_unstarted`) has no run to read, and has ended."""
+    goes on; any read that fails names nothing this pass."""
     runs = state.request_runs(request_key)
+    if not runs:
+        return False
     known = state.app_ended_runs(runs)
     for run_id in runs:
         if run_id in known:

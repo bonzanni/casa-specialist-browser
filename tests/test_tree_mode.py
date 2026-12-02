@@ -1,9 +1,8 @@
 """A request started from the specialist's own chat session (`CASA_SESSION_KIND=main`) is
-marked before its first run is created. Such a request has no turn bound and no step bound,
-Casa is never asked to continue it, it is driven only from that kind of session, and it
-belongs to the plugin process that last passed the gate for one of its runs. A request
-started from any other session keeps the rules it has, and each kind refuses to drive the
-other's runs."""
+marked when its runs are posted. Such a request has no turn bound and no step bound, Casa is
+never asked to continue it, it is driven only from that kind of session, and it belongs to
+the plugin process that last passed the gate for one of its runs. A request started from any
+other session keeps the rules it has, and each kind refuses to drive the other's runs."""
 from __future__ import annotations
 
 import json
@@ -20,7 +19,6 @@ import continuation
 import copy_text
 import state
 import tooling
-import tools_run
 from conftest import SERVER, admitted_run
 
 BIND_B = "casa-bind-" + "b" * 32
@@ -59,27 +57,13 @@ def _gone_process() -> int:
 
 
 def _left_behind(runs, pid: int) -> list[tuple]:
-    """The owner of every run's request, and every run's lease, name a process that is gone;
-    the lease rows as they then stand."""
+    """Every run's lease names a process that is gone; the lease rows as they then stand."""
     with state._tx() as con:
         for run in runs:
             con.execute("INSERT OR REPLACE INTO leases (run_id, pid, start_time, taken_at) "
                         "VALUES (?, ?, '1', ?)", (run, pid, time.time()))
-            con.execute("UPDATE admissions SET owner_pid = ?, owner_start = '1' WHERE tree = 1 "
-                        "AND request_key = (SELECT request_group FROM intents WHERE run_id = ?)",
-                        (pid, run))
     assert not any(state.owner_alive(run) for run in runs)
     return _leases()
-
-
-def _owner(key: str) -> tuple:
-    """The process a request's admission row names as its owner: (pid, start time)."""
-    con = state._connect()
-    try:
-        return con.execute("SELECT owner_pid, owner_start FROM admissions "
-                           "WHERE request_key = ?", (key,)).fetchone()
-    finally:
-        con.close()
 
 
 def _batch(n: int) -> list[dict]:
@@ -136,12 +120,6 @@ def test_start_runs_marks_the_request(env, monkeypatch):
     runs = admitted_run(env, n=2)
     for run in runs:
         assert state.run_in_tree(run) and state.owner_alive(run)
-    # the request itself is this process's, whatever becomes of its runs' leases
-    key = state.run_binding(runs[0]).request_group
-    assert _owner(key) == (os.getpid(), state._start_time(os.getpid()))
-    with state._tx() as con:
-        con.execute("DELETE FROM leases")
-    assert all(state.owner_alive(run) for run in runs)
     env.ok("continue_run", run_ref=runs[0])
     assert continuation._driven is None          # no run is handed on at a turn's end there
     b = state.run_binding(runs[0])
@@ -159,23 +137,8 @@ def test_start_runs_marks_the_request(env, monkeypatch):
                 f"admission:{cid}", "nope", "request:nope", "intent:nope", "admission:nope"):
         assert not state.ref_in_tree(ref), ref
     assert not state.run_in_tree(other) and not state.run_in_tree("nope")
-    assert _owner(b.request_group) == (None, None)        # no owner outside that session
     assert continuation._driven == other
     assert all(state.run_in_tree(run) for run in runs)        # the first request's stays
-
-
-def _between_creates(monkeypatch, then) -> None:
-    """`then()` runs once: after the first run of the next request was created, and before
-    its second is."""
-    real = tools_run._post_run
-    created: list[str] = []
-
-    def post(client, body):
-        if len(created) == 1:
-            then()
-        created.append(real(client, body))
-        return created[-1]
-    monkeypatch.setattr(tools_run, "_post_run", post)
 
 
 def _swept_from_outside(monkeypatch) -> dict:
@@ -185,107 +148,64 @@ def _swept_from_outside(monkeypatch) -> dict:
         return continuation.sweep_answer(time.time() + continuation.STALE_S + 10)
 
 
-def test_a_request_is_marked_and_owned_before_its_second_run(env, monkeypatch):
-    """Casa's sweep passes while a request of two runs is half created, and the app has
-    already started the first: the request is marked and that run owned, so the sweep names
-    nothing of it for a turn of its own."""
-    _session(monkeypatch, True)
-    seen: dict = {}
+# A request is the helper's only once all its runs were created. A batch that did not fully
+# start there is carried on by its own turns, as one started from any other session.
 
-    def sweep() -> None:
-        (first,) = env.app.runs
-        env.app.set_state(first, "running")      # the app starts a run as soon as it has it
-        seen["marked"] = state.run_in_tree(first)
-        seen["owned"] = state.owner_alive(first)
-        seen["swept"] = _swept_from_outside(monkeypatch)
-    _between_creates(monkeypatch, sweep)
-    first, second = admitted_run(env, n=2)
-    assert seen == {"marked": True, "owned": True, "swept": {"runs": []}}
-    assert state.run_in_tree(second) and state.owner_alive(second)
-    assert _continues(env) == []
-
-
-def test_a_request_created_in_part_is_marked_and_owned(env, monkeypatch):
-    """The second run's create fails: the request is marked all the same and its first run
-    is this process's, so the helper that started it carries that run on and no turn is ever
-    asked for it."""
-    _session(monkeypatch, True)
+@pytest.mark.parametrize("main", [True, False])
+def test_a_batch_that_did_not_all_start_is_carried_on_by_its_own_turns(env, monkeypatch, main):
+    """The second of two creates fails. The request is not marked and nothing owns its run,
+    in the specialist's own chat session as outside it: the sweep names the run and the run
+    not yet created for a turn, and that turn creates the missing run. The session that
+    started it is refused on the run."""
+    _session(monkeypatch, main)
     env.app.fail_creates = {2}
     text = env.ok("start_runs", runs=_batch(2))
+    if main:
+        assert text == (
+            "Started 1 of 2 run(s); the rest are recorded. This task now carries on by "
+            "itself in Casa's own turns: make no more calls for it, and say in your result "
+            "that it carries on by itself.")
+    else:
+        assert text == "Started 1 of 2 run(s); the rest are recorded and continue later."
     (first,) = env.app.runs
-    # nothing there creates the rest later, and the result does not say that anything will
-    assert text == (f"Started 1 of 2 run(s): {first}. The others could not be started. Carry "
-                    f"on with run {first}, and say in your result which part of the task was "
-                    "not started.")
-    assert text == copy_text.TREE_FORM["SUBMIT_PARTIAL"].format(done=1, total=2, ids=first,
-                                                                first=first)
-    key = state.run_binding(first).request_group
-    assert state.run_in_tree(first) and state.ref_in_tree(f"request:{key}")
-    assert state.owner_alive(first) and [row[1] for row in _leases()] == [os.getpid()]
-    env.app.set_state(first, "running")
-    assert _swept_from_outside(monkeypatch) == {"runs": []}
-    observed = env.ok("run_observe", run_id=first)
-    assert observed != copy_text.DRIVEN_BY_TURNS and "Invoices" in observed
-    assert _continues(env) == []
-
-
-def test_a_part_started_request_is_the_runs_that_started(env, monkeypatch):
-    """The third of three creates fails. From there the request is its two runs: the result
-    names them, finishing the first names the second and finishing the second names nothing,
-    Casa's Stop list shows it by a run's state and drops it when both have ended, and the
-    sweep then names it as ended."""
-    _session(monkeypatch, True)
-    env.app.fail_creates = {3}
-    text = env.ok("start_runs", runs=_batch(3))
-    r1, r2 = env.app.runs
-    assert text == (f"Started 2 of 3 run(s): {r1}, {r2}. The others could not be started. "
-                    f"Carry on with run {r1}, and say in your result which part of the task "
-                    "was not started.")
-    b = state.run_binding(r1)
+    b = state.run_binding(first)
     key = b.request_group
-    assert state.admission(key).status == "submitted"
-    status = json.loads(env.ok("browser_status"))["note"]
-    assert f"- {r1}: queued" in status and f"- {r2}: queued" in status
-    assert "not created yet" not in status
-    env.app.set_state(r1, "running")
-    assert _stop_list(env, monkeypatch) == [
-        {"ref": f"request:{key}", "state": "running",
-         "tasks": ["invoice: Download invoice 0.", "invoice: Download invoice 1."]}]
-    assert "ended" not in _swept_from_outside(monkeypatch)
-
-    env.casa.calls.clear()
-    note = _finish(env, r1)
-    assert f" The next run of this request is {r2}: carry on with it." in note
-    env.app.set_state(r2, "running")
-    note = _finish(env, r2)
-    assert "next run" not in note and "intent:" not in note and "carry on" not in note
-    assert note.startswith(copy_text.FINISHED.format(status="matched")
-                           + copy_text.TREE_FORM["SPEAK_TO_THE_OPERATOR"])
+    missing = state.admission(key).request_ids[1]
+    assert state.admission(key).status == "submitting"
+    assert not state.tree_requests() and not state.run_in_tree(first)
+    assert not state.ref_in_tree(f"request:{key}") and _leases() == []
+    env.app.set_state(first, "running")          # the app starts a run as soon as it has it
+    if main:
+        assert env.ok("run_observe", run_id=first) == copy_text.DRIVEN_BY_TURNS
+        assert _leases() == []
+    assert _swept_from_outside(monkeypatch) == {"runs": [
+        {"run_ref": first, "binding_ref": b.binding_ref},
+        {"run_ref": f"intent:{missing}", "binding_ref": b.binding_ref},
+        {"run_ref": f"request:{key}", "binding_ref": b.binding_ref}]}
     assert _continues(env) == []
-    assert state.next_in_group(key) is None
-    assert _stop_list(env, monkeypatch) == []
-    assert _swept_from_outside(monkeypatch) == {
-        "runs": [], "ended": [{"ref": f"request:{key}", "binding_ref": b.binding_ref}]}
-    assert len(env.app.posts("/v1/runs")) == 3            # the third was asked for once
+    # the turn the sweep's answer brings creates the missing run, and drives the first
+    _session(monkeypatch, False)
+    assert env.ok("continue_run", run_ref=f"intent:{missing}").startswith("Run run")
+    (second,) = set(env.app.runs) - {first}
+    assert state.intent(missing).run_id == second
+    assert "Invoices" in env.ok("run_observe", run_id=first)
+    assert not state.tree_requests() and not state.run_in_tree(second)
+    if main:
+        _session(monkeypatch, True)
+        assert env.ok("run_observe", run_id=second) == copy_text.DRIVEN_BY_TURNS
 
 
-def test_a_request_none_of_whose_runs_started_is_over(env, monkeypatch):
+def test_a_batch_that_all_started_is_marked_and_owned(env, monkeypatch):
     _session(monkeypatch, True)
-    env.app.fail_creates = {1}
     text = env.ok("start_runs", runs=_batch(2))
-    assert text == "None of the 2 run(s) could be started. Say so in your result."
-    assert text == copy_text.NONE_STARTED.format(total=2)
-    assert env.app.runs == {} and len(env.app.posts("/v1/runs")) == 1
-    (key,) = state.tree_requests()
-    row = state.admission(key)
-    assert row.status == "submitted"
-    status = json.loads(env.ok("browser_status"))["note"]
-    assert "not created yet" not in status and "Runs for this request" not in status
-    assert _stop_list(env, monkeypatch) == []
-    # Casa posted the request's card when it admitted it: the sweep names the request as
-    # ended, so that card does not stay as if something were going
-    assert _swept_from_outside(monkeypatch) == {
-        "runs": [], "ended": [{"ref": f"request:{key}", "binding_ref": row.binding_ref}]}
+    r1, r2 = env.app.runs
+    assert text.startswith(copy_text.STARTED.format(n=2, ids=f"{r1}, {r2}", first=r1))
+    assert state.tree_requests() == {state.run_binding(r1).request_group}
+    assert all(state.run_in_tree(r) and state.owner_alive(r) for r in (r1, r2))
+    assert [row[:2] for row in _leases()] == [(r1, os.getpid()), (r2, os.getpid())]
+    env.app.set_state(r1, "running")
+    assert _swept_from_outside(monkeypatch) == {"runs": []}
+    assert "Invoices" in env.ok("run_observe", run_id=r1)
     assert _continues(env) == []
 
 
@@ -315,24 +235,6 @@ def test_outside_that_session_a_part_started_request_waits_for_its_turn(env, mon
     assert "ended" not in out
 
 
-def test_outside_that_session_a_request_is_never_marked(env, monkeypatch):
-    _session(monkeypatch, False)
-    monkeypatch.setattr(continuation, "_driven", None)
-    seen: dict = {}
-
-    def look() -> None:
-        (first,) = env.app.runs
-        seen["marked"] = state.run_in_tree(first) or bool(state.tree_requests())
-        seen["leases"] = _leases()
-    _between_creates(monkeypatch, look)
-    first, second = admitted_run(env, n=2)
-    assert seen == {"marked": False, "leases": []}
-    assert not state.tree_requests()
-    assert not state.run_in_tree(first) and not state.run_in_tree(second)
-    # the turn's lease on the run it drives, written when every run exists, as it was
-    assert [row[0] for row in _leases()] == [first] and continuation._driven == first
-
-
 def test_the_mark_is_added_to_a_database_made_before_it(plugin_data):
     """A store written by the released plugin gets the column in place, and its requests read
     as started outside the specialist's own chat session."""
@@ -353,9 +255,6 @@ PRAGMA user_version = 1;
     state.set_request_tree("k1", True)
     assert state.ref_in_tree("request:k1") and state.ref_in_tree("admission:conf-1")
     assert state.admission("k1").status == "submitted"
-    assert _owner("k1") == (os.getpid(), state._start_time(os.getpid()))
-    state.set_request_tree("k1", False)
-    assert _owner("k1") == (None, None)
 
 
 # -- what does not apply ---------------------------------------------------------------------
@@ -582,8 +481,7 @@ def test_a_run_that_ended_is_not_claimed(tree):
     tree.ok("run_cancel", run_id=r1)
     rows = _left_behind((r1, r2), _gone_process())
     tree.ok("run_observe", run_id=r2)
-    # the request is this process's again; the lease of the run that ended is not rewritten
-    assert state.owner_alive(r2)
+    assert state.owner_alive(r2) and not state.owner_alive(r1)
     assert [row for row in _leases() if row[0] == r1] == [row for row in rows if row[0] == r1]
 
 
