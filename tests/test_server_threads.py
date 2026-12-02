@@ -225,6 +225,23 @@ def test_a_cancelled_call_ends_and_writes_no_response(rig):
     assert srv.ids() == [2]
 
 
+def test_a_cancelled_wait_tells_the_caller_nothing():
+    """The caller has let go of a cancelled request: no progress line is sent for it."""
+    told: list[int] = []
+    cancel = threading.Event()
+    tooling.bind(cancel, lambda: told.append(1))
+    try:
+        with tooling.LOCK:
+            tooling.pause(0.01)
+            assert told == [1]                   # a wait that goes on says so
+            cancel.set()
+            with pytest.raises(tooling.Cancelled):
+                tooling.pause(5)
+    finally:
+        tooling.bind(None, None)
+    assert told == [1]
+
+
 def test_progress_goes_out_on_the_requests_token(rig, monkeypatch):
     monkeypatch.setattr(browser_server, "PROGRESS_EVERY_S", 0.1)
 
@@ -363,12 +380,24 @@ def test_outside_a_main_the_loop_is_todays(rig):
     assert rig.threads == [srv.main]             # the call ran on the loop's own thread
 
 
+#: The server as its own process. A test run started from a background shell inherits an
+#: ignored interrupt signal, and Python then installs no handler for it; the handler Python
+#: installs when the signal is at its default is set here, in the child itself, before the
+#: server starts.
+_LAUNCH = """
+import runpy, signal, sys
+signal.signal(signal.SIGINT, signal.default_int_handler)
+sys.path.insert(0, {server!r})
+runpy.run_path({script!r}, run_name="__main__")
+"""
+
+
 def _spawn(env: dict) -> subprocess.Popen:
     """The server as Casa starts it, with the interrupt signal at its default."""
+    launch = _LAUNCH.format(server=str(SERVER), script=str(SERVER / "browser_server.py"))
     return subprocess.Popen(
-        [sys.executable, str(SERVER / "browser_server.py")], stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
-        preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+        [sys.executable, "-c", launch], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, env=env)
 
 
 def test_the_process_ends_on_sigint_while_a_call_waits(tree):

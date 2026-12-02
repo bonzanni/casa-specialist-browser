@@ -115,8 +115,9 @@ def paused(ident: int | None) -> bool:
 def pause(seconds: float) -> None:
     """Wait `seconds` inside a tool. For a call a thread serves, `LOCK` is let go for the
     wait, so other calls run meanwhile; the wait ends early when the call's request is
-    cancelled, and `Cancelled` is then raised once the lock is held again. With nothing bound
-    (a process that answers one call at a time) it is `time.sleep`."""
+    cancelled, and `Cancelled` is then raised once the lock is held again, with nothing more
+    told to the caller. With nothing bound (a process that answers one call at a time) it is
+    `time.sleep`."""
     cancel = _CALL.cancel
     if cancel is None:
         time.sleep(seconds)
@@ -129,10 +130,10 @@ def pause(seconds: float) -> None:
     finally:
         _PAUSED.discard(me)              # before the lock: a call that wants it is at work
         LOCK.acquire()
-    if _CALL.progress is not None:
-        _CALL.progress()
     if cancel.is_set():
         raise Cancelled()
+    if _CALL.progress is not None:
+        _CALL.progress()
 
 
 UNKNOWN_MEMBER = "(an argument this tool does not take)"

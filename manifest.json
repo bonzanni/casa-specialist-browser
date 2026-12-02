@@ -15,7 +15,7 @@
     {
       "kind": "plugin/implementation",
       "identifier": "browser",
-      "digest": "sha256:3ff343ddf931f21162fb338a13cd86635c56b9cb0572633c67c6ff741a25a3fe",
+      "digest": "sha256:fe7fe70a8b19f15053c185db8c0964f9ef7c8af97f0883858d9c8cf6d60ae9dd",
       "source": {
         "type": "bundled",
         "path": "plugins/browser"
