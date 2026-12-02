@@ -608,12 +608,13 @@ def card_question(group: str) -> str | None:
     return None if row is None else row[0]
 
 
-VOID_REASONS = ("superseded", "withheld", "undelivered")
+VOID_REASONS = ("superseded", "withheld", "undelivered", "forgotten")
 
 
 def void_group(group: str, reason: str = "superseded") -> None:
     """Every unused token of the card stops working: a newer question
-    superseded it, Casa withheld it, or it was never delivered."""
+    superseded it, Casa withheld it, it was never delivered, or Casa delivered it
+    and has since forgotten it (its buttons take no tap)."""
     if reason not in VOID_REASONS:
         raise ValueError("unknown void reason")
     with _tx() as con:

@@ -488,7 +488,8 @@ def submit(key: str, client) -> str:
         try:
             run_id = _post_run(client, body)
         except AppError:
-            return copy_text.SUBMIT_PARTIAL.format(done=len(started), total=len(bodies))
+            return copy_text.say("SUBMIT_PARTIAL").format(done=len(started),
+                                                          total=len(bodies))
         started.append(run_id)
         if tree:
             state.own(run_id)            # this process's from here on, with those before it
@@ -636,21 +637,24 @@ def card_notes(run_id: str, entry: dict | None, now: float) -> list[str]:
 def question_notes(run_id: str, question_id: str, now: float) -> list[str]:
     """What the run's open question asks of this turn: a delivered, unexpired,
     unanswered card waits on the operator; an answer being finished waits on Casa Browser; a
-    card still being delivered waits; a withheld card, or none at all, is posted again. In the
+    card still being delivered waits; a withheld card, or none at all, is posted again, and so
+    is a card Casa has forgotten (the latest of the two decides the sentence). In the
     specialist's own chat session an answer being finished is not said here: the result's
     first lines say it (`answers.head`)."""
-    withheld = in_flight = False
+    lost: str | None = None          # why the latest such card is not with the operator
+    in_flight = False
     for g in state.question_cards(run_id, question_id):
         s = state.card_state(g.group)
         if s.answered_kind is not None:
             return [] if session.in_tree() else [copy_text.say("ANSWER_IN_PROGRESS")]
         if s.voided:
-            withheld = withheld or s.void_reason == "withheld"
+            if s.void_reason in ("withheld", "forgotten"):
+                lost = s.void_reason
             continue
         status = state.card_delivery_status(g.group)
         if status == "withheld":
             state.void_group(g.group, "withheld")
-            withheld = True
+            lost = "withheld"
         elif status in (None, "unknown"):
             state.void_group(g.group, "undelivered")
         elif s.expires_at > now:
@@ -659,8 +663,8 @@ def question_notes(run_id: str, question_id: str, now: float) -> list[str]:
             in_flight = True
     if in_flight:
         return [copy_text.say("QUESTION_UNCONFIRMED")]
-    if withheld:
-        return [copy_text.QUESTION_WITHHELD]
+    if lost:
+        return [copy_text.CARD_FORGOTTEN if lost == "forgotten" else copy_text.QUESTION_WITHHELD]
     return [copy_text.QUESTION_WAITING]
 
 
@@ -1492,8 +1496,8 @@ def _retire_forgotten_card(run_id: str, entry: dict) -> None:
     """Casa keeps a card's buttons in memory, so a card it delivered before it restarted takes
     no tap, and Casa then answers `unknown` for its deposit. As a wait on a question begins,
     Casa is asked once about the question's open card when this plugin holds it delivered; a
-    card Casa has forgotten is retired as a withheld one is, and the wait says to post the
-    question again. When Casa cannot be asked, the card stays as it was."""
+    card Casa has forgotten is retired, and the wait says so and to post the question again
+    (`CARD_FORGOTTEN`). When Casa cannot be asked, the card stays as it was."""
     if entry["state"] != "waiting_approval":
         return
     card = state.open_card(run_id, time.time(), "question")
@@ -1508,7 +1512,7 @@ def _retire_forgotten_card(run_id: str, entry: dict) -> None:
         log.warning("card not asked about: %s", exc.code.split(":", 1)[0])
         return
     if status == "unknown":
-        state.void_group(card.group, "withheld")
+        state.void_group(card.group, "forgotten")
 
 
 def _own_first(run_id: str, binding: state.RunBinding, runs: dict[str, dict]) -> str | None:
@@ -1630,7 +1634,8 @@ def _after_wait(run_id: str, binding: state.RunBinding, client) -> list[str]:
         closing = None                   # the result's first line says so, and what to do
     else:
         closing = _closing(run_id, binding, runs, entry)
-    if closing is not None and closing not in out:
+    said = closing == copy_text.POST_CARD_FIRST and copy_text.CARD_FORGOTTEN in out
+    if closing is not None and closing not in out and not said:
         out.append(closing)
     if entry["state"] in TERMINAL and state.owner_gone_ended(run_id):
         out.append(copy_text.OWNER_GONE_ENDED)       # the sweep ended it, its session gone

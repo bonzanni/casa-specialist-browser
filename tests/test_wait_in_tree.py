@@ -293,8 +293,12 @@ def test_a_card_casa_has_forgotten_is_posted_again(tree, pipe):
     started = time.monotonic()
     lines = tree.ok("run_wait", run_id=run, max_wait_s=30).split("\n")
     assert time.monotonic() - started < 1
-    assert lines == [f"Run {run}: waiting_approval.", *TASK, copy_text.QUESTION_WITHHELD,
-                     copy_text.POST_CARD_FIRST]
+    # one line says what happened to the card and what to do: nothing repeats it
+    assert lines == [f"Run {run}: waiting_approval.", *TASK,
+                     "The operator's card for this question stopped working when Casa "
+                     "restarted: post the question again (post_question)."]
+    assert lines[-1] == copy_text.CARD_FORGOTTEN
+    assert tree.ok("continue_run", run_ref=run).split("\n")[-1] == copy_text.CARD_FORGOTTEN
     assert _asked_about(tree, reference) == 1
     assert state.open_card(run, time.time(), "question") is None
     assert tree.app.answers == [] and tree.app.runs[run]["pending_question"] == qid

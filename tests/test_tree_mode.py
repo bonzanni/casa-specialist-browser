@@ -175,7 +175,11 @@ def test_a_request_created_in_part_is_marked_and_owned(env, monkeypatch):
         {"mode": "account", "sites": [{"site_id": "s1", "access": "account"}],
          "task_kind": "invoice", "task_text": f"Download invoice {i}.",
          "result_expectation": "A PDF."} for i in range(2)])
-    assert text == copy_text.SUBMIT_PARTIAL.format(done=1, total=2)
+    # nothing there creates the rest later, and the result does not say that anything will
+    assert text == ("Started 1 of 2 run(s); the others could not be started. Carry on with the "
+                    "started ones, and say in your result which part of the task was not "
+                    "started.")
+    assert text == copy_text.TREE_FORM["SUBMIT_PARTIAL"].format(done=1, total=2)
     (first,) = env.app.runs
     key = state.run_binding(first).request_group
     assert state.run_in_tree(first) and state.ref_in_tree(f"request:{key}")

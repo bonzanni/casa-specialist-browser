@@ -417,6 +417,9 @@ QUESTION_POSTED_NO_CONFIRM = ("Asked the operator; the picture did not reach the
                               "continues the run.")
 QUESTION_WAITING = "A question waits with no card: call post_question with run_id."
 QUESTION_WITHHELD = "The question did not reach the operator: post it again with post_question."
+#: a card Casa delivered and no longer knows: its buttons take no tap (`tools_run`'s wait)
+CARD_FORGOTTEN = ("The operator's card for this question stopped working when Casa restarted: "
+                  "post the question again (post_question).")
 ANSWER_IN_PROGRESS = ("The operator answered the question; Casa Browser is finishing it. End "
                       "your turn; the result continues the run.")
 ANSWER_APPLIED = "The operator's answer was applied: {receipt}"
@@ -573,6 +576,10 @@ TREE_FORM = {
                      "one line saying you still need it."),
     "ENDED_TOLD": "Whoever gave you the task was already told how it ended.",
     "NEXT_QUEUED": " The next run of this request is {run_id}: carry on with it.",
+    # nothing there creates the missing runs later (no turn is ever asked for the request)
+    "SUBMIT_PARTIAL": ("Started {done} of {total} run(s); the others could not be started. "
+                       "Carry on with the started ones, and say in your result which part of "
+                       "the task was not started."),
     "ANSWER_UNCONFIRMED": ("Casa could not confirm that message reached the operator: say in "
                            "your result that your answer may not have reached them and that "
                            "they can ask again, and never repeat the answer."),
