@@ -7,6 +7,13 @@ Nothing a caller sent, and no exception text, is echoed into a response:
 an unknown tool, bad arguments or a failing tool each answer a fixed
 sentence, so no secret, address or token can travel back through an error.
 Standard library only (Casa runs plugin servers with the container's python3).
+
+A process answers one request before it reads the next, except the process of
+the specialist's own chat session (`session.in_tree`), which serves that
+session and everything it starts: there each `tools/call` is answered on its
+own thread, so a call that waits holds up no other. The plugin's code still
+runs on one thread at a time (`tooling.LOCK`); only a call inside
+`tooling.pause` lets another one in.
 """
 from __future__ import annotations
 
@@ -14,10 +21,13 @@ import json
 import logging
 import os
 import sys
+import threading
+import time
 
 import casa_broker
 import copy_text
 import pairing
+import session
 import tooling
 import tools_ops  # noqa: F401 — registers the cards, taps and screenshots
 import tools_run  # noqa: F401 — registers the run tools
@@ -45,6 +55,10 @@ DEFAULT_PROTOCOL = "2024-11-05"
 #: where a `tools/call` request's metadata names the call
 CALL_ID_KEY = "claudecode/toolUseId"
 MAX_CALL_ID = 128
+#: a call that waits tells its caller it is alive at most this often, in seconds
+PROGRESS_EVERY_S = 20.0
+
+log = logging.getLogger("browser.server")
 
 #: name -> {"description", "schema", "fn", "slot"}
 TOOLS = tooling.TOOLS
@@ -138,10 +152,125 @@ def _reject_constant(name: str):
     raise ValueError("non-standard JSON constant")
 
 
+def _id_like(value):
+    """`value` when it is what JSON-RPC uses to name a request, a string or a number, else
+    None."""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return None
+    return value
+
+
+def _progress_token(req: dict):
+    """The request's progress token (`_meta.progressToken`), or None."""
+    params = req.get("params")
+    meta = params.get("_meta") if isinstance(params, dict) else None
+    return _id_like(meta.get("progressToken")) if isinstance(meta, dict) else None
+
+
+def _serve_calls_on_threads() -> None:
+    """The loop of the specialist's own chat session. Each `tools/call` runs on a daemon
+    thread of its own, under `tooling.LOCK`; every other method is answered here, on the
+    reading thread. A `notifications/cancelled` ends the call it names at that call's next
+    wait, with no response. When stdin ends, the calls that are at work are waited for; a
+    call inside `tooling.pause` is not (it may wait for an hour)."""
+    out = sys.stdout
+    writing = threading.Lock()
+    #: request id -> the event that cancels its call, while the call is open
+    cancels: dict = {}
+    serving: list[threading.Thread] = []
+
+    def write(message: dict) -> None:
+        with writing:
+            out.write(json.dumps(message) + "\n")
+            out.flush()
+
+    def answer(message: dict) -> None:
+        """A call thread's write: a stream that has closed behind the call ends nothing."""
+        try:
+            write(message)
+        except (OSError, ValueError) as exc:
+            log.warning("not written (%s)", type(exc).__name__)
+
+    def progress_on(token):
+        sent = {"n": 0, "at": time.monotonic()}
+
+        def progress() -> None:
+            now = time.monotonic()
+            if now - sent["at"] < PROGRESS_EVERY_S:
+                return
+            sent["n"], sent["at"] = sent["n"] + 1, now
+            answer({"jsonrpc": "2.0", "method": "notifications/progress",
+                    "params": {"progressToken": token, "progress": sent["n"]}})
+        return progress
+
+    def serve(req: dict, key, cancel: threading.Event) -> None:
+        token = _progress_token(req)
+        tooling.bind(cancel, progress_on(token) if token is not None else None)
+        try:
+            with tooling.LOCK:
+                resp = handle(req)
+        except tooling.Cancelled:
+            pass                                # the caller has let go: nothing is answered
+        except Exception:  # noqa: BLE001 — never an exception's text
+            answer({"jsonrpc": "2.0", "id": req.get("id"),
+                    "error": {"code": -32603, "message": "internal error"}})
+        else:
+            if resp is not None:
+                answer(resp)
+        finally:
+            tooling.bind(None, None)
+            if key is not None and cancels.get(key) is cancel:
+                del cancels[key]
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line, parse_constant=_reject_constant)
+        except (ValueError, RecursionError):
+            write({"jsonrpc": "2.0", "id": None,
+                   "error": {"code": -32700, "message": "parse error"}})
+            continue
+        method = req.get("method") if isinstance(req, dict) else None
+        if method == "tools/call":
+            # a call whose request has no usable id runs the same way and cannot be cancelled
+            key = _id_like(req.get("id"))
+            cancel = threading.Event()
+            if key is not None:
+                cancels[key] = cancel
+            serving[:] = [t for t in serving if t.is_alive()]
+            thread = threading.Thread(target=serve, args=(req, key, cancel), daemon=True)
+            serving.append(thread)
+            thread.start()
+            continue
+        if method == "notifications/cancelled":
+            params = req.get("params")
+            wanted = _id_like(params.get("requestId")) if isinstance(params, dict) else None
+            cancel = cancels.get(wanted) if wanted is not None else None
+            if cancel is not None:
+                cancel.set()
+        try:
+            resp = handle(req)
+        except Exception:  # noqa: BLE001 — never crash the stdio loop
+            resp = {"jsonrpc": "2.0", "id": None,
+                    "error": {"code": -32603, "message": "internal error"}}
+        if resp is not None:
+            write(resp)
+    while True:
+        at_work = [t for t in serving if t.is_alive() and not tooling.paused(t.ident)]
+        if not at_work:
+            return
+        at_work[0].join(0.05)
+
+
 def main() -> None:
     # stderr only, code words only: no module logs a value, a body or a secret
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr,
                         format="%(name)s: %(message)s")
+    if session.in_tree():
+        _serve_calls_on_threads()
+        return
     for line in sys.stdin:
         line = line.strip()
         if not line:

@@ -165,6 +165,14 @@ def env(app_env, broker, plugin_data, monkeypatch, tmp_path):
     return Env
 
 
+@pytest.fixture
+def tree(env, monkeypatch):
+    """`env`, in the specialist's own chat session: Casa starts that session's server with
+    `CASA_SESSION_KIND=main`, and one process serves it and everything it starts."""
+    monkeypatch.setenv("CASA_SESSION_KIND", "main")
+    return env
+
+
 def admitted_run(env, *, mode="account", sites=None, n=1, binding=None):
     """Start `n` admitted runs through start_runs; returns their run ids."""
     import state

@@ -18,11 +18,19 @@ A tool is registered with `@tool(name, description, schema, slot=None)`:
 
 Failures become one fixed sentence plus the failure's code word, never text
 the app or Casa wrote.
+
+A process that serves several calls at once (the specialist's own chat session)
+runs each on its own thread: the thread holds `LOCK` for the whole call, so the
+plugin's code still runs on one thread at a time, and only `pause` lets go of
+it. What belongs to one call (its notes, its picture, its run's count, its
+cancel signal) is kept per thread.
 """
 from __future__ import annotations
 
 import json
 import re
+import threading
+import time
 
 import copy_text
 from app_client import AppError, sentence_for
@@ -31,34 +39,100 @@ from casa_broker import BrokerFailed, DepositFailed
 TOOLS: dict[str, dict] = {}
 #: the calls this process has served: one process per turn, so this turn's (the step bound)
 calls_made = 0
-#: this call's run, counted over all that run's turns (the loop catch); 0 for no run
-run_calls = 0
-#: sentences code wants on the current call's result (delivery outcomes)
-_NOTES: list[str] = []
-#: the picture the current call returns beside its text, base64
-_IMAGE: str | None = None
 #: a longer result is cut: above 50,000 characters the CLI moves it to a file Fido cannot open
 MAX_RESULT_CHARS = 48_000
+#: held for the whole of every tool call that a thread serves, once; only `pause` lets go
+LOCK = threading.RLock()
 
+
+class _Call(threading.local):
+    """What the thread serving a call keeps for it."""
+
+    def __init__(self):
+        #: this call's run, counted over all that run's turns (the loop catch); 0 for no run
+        self.run_calls = 0
+        #: sentences code wants on this call's result (delivery outcomes)
+        self.notes: list[str] = []
+        #: the picture this call returns beside its text, base64
+        self.image: str | None = None
+        #: set when the call's request is cancelled; None when the call cannot be
+        self.cancel: threading.Event | None = None
+        #: tells the caller a waiting call is alive; None when the caller gave no way to
+        self.progress = None
+
+
+_CALL = _Call()
+#: the threads now inside `pause`: they hold no lock
+_PAUSED: set[int] = set()
+
+
+def __getattr__(name: str):
+    # `tooling.run_calls`: the count of the call this thread serves
+    if name == "run_calls":
+        return _CALL.run_calls
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def note(sentence: str) -> None:
     """Add a sentence to the result of the tool call now running."""
-    if sentence not in _NOTES:
-        _NOTES.append(sentence)
+    if sentence not in _CALL.notes:
+        _CALL.notes.append(sentence)
 
 
 def attach_image(b64: str) -> None:
     """Return this picture beside the text of the tool call now running."""
-    global _IMAGE
-    _IMAGE = b64
+    _CALL.image = b64
 
 
 def take_image() -> str | None:
     """The picture of the call that just ended, once."""
-    global _IMAGE
-    image, _IMAGE = _IMAGE, None
+    image, _CALL.image = _CALL.image, None
     return image
+
+
+class Cancelled(BaseException):
+    """The call's request was cancelled: the call ends and answers nothing."""
+
+
+def bind(cancel: threading.Event | None, progress) -> None:
+    """What the thread serving a call knows about it: the event set when its request is
+    cancelled, and a function that tells the caller the call is alive (None when the request
+    named no way to). The thread then runs the call holding `LOCK`. `bind(None, None)` clears
+    both."""
+    _CALL.cancel, _CALL.progress = cancel, progress
+
+
+def has_progress() -> bool:
+    """Whether the call this thread serves can tell its caller that it is alive."""
+    return _CALL.progress is not None
+
+
+def paused(ident: int | None) -> bool:
+    """Whether the thread `ident` is inside `pause` now."""
+    return ident in _PAUSED
+
+
+def pause(seconds: float) -> None:
+    """Wait `seconds` inside a tool. For a call a thread serves, `LOCK` is let go for the
+    wait, so other calls run meanwhile; the wait ends early when the call's request is
+    cancelled, and `Cancelled` is then raised once the lock is held again. With nothing bound
+    (a process that answers one call at a time) it is `time.sleep`."""
+    cancel = _CALL.cancel
+    if cancel is None:
+        time.sleep(seconds)
+        return
+    me = threading.get_ident()
+    LOCK.release()
+    _PAUSED.add(me)
+    try:
+        cancel.wait(seconds)
+    finally:
+        _PAUSED.discard(me)              # before the lock: a call that wants it is at work
+        LOCK.acquire()
+    if _CALL.progress is not None:
+        _CALL.progress()
+    if cancel.is_set():
+        raise Cancelled()
 
 
 UNKNOWN_MEMBER = "(an argument this tool does not take)"
@@ -202,15 +276,15 @@ def call(name: str, arguments) -> tuple[str, bool]:
     every outcome — an argument of any wrong type, a refusal, a failure, a
     result — goes through `_finish`, so a delivering tool always answers its
     envelope and a tool with an ending always ends with it."""
-    global calls_made, run_calls, _IMAGE
+    global calls_made
     calls_made += 1                     # every call takes a model turn, refused or not
-    run_calls, _IMAGE = 0, None
+    _CALL.run_calls, _CALL.image = 0, None
     spec = TOOLS.get(name)
     if spec is None:
         return copy_text.UNKNOWN_TOOL, True
     if arguments is None:
         arguments = {}
-    _NOTES.clear()
+    _CALL.notes.clear()
     delivery = Delivery(spec["slot"]) if spec["slot"] else None
     bad = check_arguments(arguments, spec["schema"])
     if bad is not None:
@@ -218,7 +292,7 @@ def call(name: str, arguments) -> tuple[str, bool]:
                     else copy_text.BAD_ARGUMENTS.format(name=bad))
         return _finish(spec, delivery, sentence, True)
     if isinstance(arguments.get("run_id"), str):
-        run_calls = _count(arguments["run_id"])
+        _CALL.run_calls = _count(arguments["run_id"])
     try:
         if delivery is None:
             text_ = spec["fn"](arguments)
@@ -232,8 +306,8 @@ def call(name: str, arguments) -> tuple[str, bool]:
             return _finish(spec, delivery, copy_text.STOPPED, False, ending=False)
         return _finish(spec, delivery, exc.text, True)
     except BaseException as exc:  # noqa: BLE001 — a fixed sentence, never the text
-        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-            raise
+        if isinstance(exc, (KeyboardInterrupt, SystemExit, Cancelled)):
+            raise                       # no result: the process ends, or the caller let go
         if (isinstance(exc, Refused) and exc.text == copy_text.STOPPED) or _stopped(arguments):
             # refused before any app call (the seal of the operator's Stop), or the call the Stop cut: the
             # Stop's own classification keeps the run's ending, not this call
@@ -280,15 +354,15 @@ def _stopped(arguments: dict) -> bool:
 
 def _finish(spec: dict, delivery: "Delivery | None", text_: str, is_error: bool, *,
             ending: bool = True) -> tuple[str, bool]:
-    global _IMAGE
+    notes = _CALL.notes
     if text_ == copy_text.STOPPED:
-        _NOTES.clear()                  # nothing more for this call: the operator's Stop says it
-        _IMAGE = None
+        notes.clear()                   # nothing more for this call: the operator's Stop says it
+        _CALL.image = None
     if len(text_) > MAX_RESULT_CHARS and not spec.get("receipt"):
         text_ = text_[:MAX_RESULT_CHARS - len(copy_text.RESULT_CUT)] + copy_text.RESULT_CUT
-    if _NOTES and not spec.get("receipt"):
-        text_ = "\n".join([text_, *_NOTES])
-    _NOTES.clear()
+    if notes and not spec.get("receipt"):
+        text_ = "\n".join([text_, *notes])
+    notes.clear()
     if delivery is not None:
         text_ = delivery.envelope(text_)
     if ending and spec.get("ending"):

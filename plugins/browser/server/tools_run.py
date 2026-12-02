@@ -1368,7 +1368,7 @@ def run_wait(args: dict) -> str:
         events, count = _event_tail(client, run_id, after)
         if events or st != first["state"] or time.monotonic() + POLL_S > deadline:
             break
-        time.sleep(POLL_S)
+        tooling.pause(POLL_S)
         st = wire.parse_run(client.request("GET", f"/v1/runs/{run_id}"))["state"]
     if events:
         _cursor[run_id] = events[-1]["seq"]
