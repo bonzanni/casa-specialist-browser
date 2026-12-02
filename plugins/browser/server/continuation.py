@@ -338,6 +338,8 @@ def end_ownerless(client, active: list[dict], now: float) -> None:
     for entry in active:
         run_id = entry["run_id"]
         binding = state.run_binding(run_id)
+        # a live view keeps an ownerless record on purpose: the session is gone, so after
+        # Done the run is ended at the next pass
         if (binding is None or binding.request_group not in marked
                 or binding.request_group in sealed or entry["state"] == "live"
                 or state.is_terminal(run_id)):

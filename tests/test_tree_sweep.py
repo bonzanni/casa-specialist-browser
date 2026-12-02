@@ -97,9 +97,10 @@ def _untouched(env, run: str, app_state: str) -> None:
 NEEDS = ("running", "waiting_approval", "starting", "ended", "file", "intent", "admission")
 
 
-def _in_need(env, need: str) -> tuple[str, str]:
+def _in_need(env, need: str) -> tuple[str, str, str, str]:
     """A marked run whose owner is gone, in a condition for which the sweep names an unmarked
-    request for a driver: the reference it would name, and the request's key."""
+    request for a driver: the reference it would name, the request's key, the run and its
+    binding."""
     (run,) = admitted_run(env)
     b = state.run_binding(run)
     assert state.run_in_tree(run)
@@ -125,7 +126,7 @@ def _in_need(env, need: str) -> tuple[str, str]:
                         (b.request_group,))
         ref = f"request:{b.request_group}"
     _disown(run)
-    return ref, b.request_group
+    return ref, b.request_group, run, b.binding_ref
 
 
 @pytest.mark.parametrize("need", NEEDS)
@@ -137,11 +138,16 @@ def test_a_tree_run_is_never_named_for_a_driver(tree, monkeypatch, need):
 
 @pytest.mark.parametrize("need", NEEDS)
 def test_an_unmarked_run_is_named_as_before(tree, monkeypatch, need):
-    """The same store rows, without the mark: today's answer."""
-    ref, key = _in_need(tree, need)
+    """The same store rows, without the mark: today's whole answer."""
+    ref, key, run, bref = _in_need(tree, need)
     state.set_request_tree(key, False)
     out = _pass(tree, monkeypatch, time.time() + continuation.STALE_S + 10)
-    assert ref in [r["run_ref"] for r in out["runs"]]
+    named = [{"binding_ref": bref, "run_ref": r}
+             for r in ([run, ref] if need == "admission" else [ref])]
+    expected = {"runs": named}
+    if need == "ended":
+        expected["ended"] = [{"binding_ref": bref, "ref": f"request:{key}"}]
+    assert out == expected
 
 
 # -- while the owner lives, nothing is ended ----------------------------------------------------

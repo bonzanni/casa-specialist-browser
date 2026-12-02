@@ -213,7 +213,7 @@ _SIGN_IN_REFUSALS = {"not_configured": copy_text.SIGN_IN_NOT_CONFIGURED,
       "page on the public web: Casa Browser sends the operator one card (the page's picture, "
       "its address as the browser shows it, a fitting 1Password item if exactly one fits) and "
       "their Yes saves the site and signs in. site_name is the site's everyday name, a label "
-      "only. End your turn after it.",
+      "only. Its result says what to do next.",
       obj(run_id=ID, site_name=text(60)), slot=CARD_SLOT)
 def ask_sign_in(args: dict, delivery) -> str:
     run_id = args["run_id"]
@@ -625,7 +625,7 @@ def _live_url() -> str | None:
       "login needs a person) or assist. reason is one short sentence "
       "of what the operator does there, in everyday words (\"Set the pickup time to 19:30.\"); never "
       "mention Done, the message says it. This message is the whole hand-over: send no "
-      "progress line before it. End your turn after it.",
+      "progress line before it. Its result says what to do next.",
       obj(run_id=ID, purpose=enum("login", "assist"), reason=text(200)), slot="live")
 def request_live_view(args: dict, delivery) -> str:
     run_id = args["run_id"]

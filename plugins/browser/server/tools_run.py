@@ -1337,8 +1337,8 @@ def _site_label(client, site_id: str) -> str:
 
 @tool("request_login_code",
       "The site emailed a sign-in code: this records that the run waits for it (up to 10 "
-      "minutes) and gives the one line that asks whoever asked you for it. End your turn with "
-      "exactly that line.", obj(run_id=ID))
+      "minutes) and gives the one line that asks whoever asked you for it. End with exactly that "
+      "line.", obj(run_id=ID))
 def request_login_code(args: dict) -> str:
     run_id = args["run_id"]
     binding, client = _prelude(run_id)
@@ -1611,8 +1611,9 @@ def _wait_in_tree(run_id: str, binding: state.RunBinding, client, max_wait_s: in
     return "\n".join(_after_wait(run_id, binding, client))
 
 
-@tool("run_wait", "Wait up to max_wait_s seconds (at most 55) for the run's state to change "
-      "or new steps to arrive.", obj(run_id=ID, max_wait_s={"type": "integer", "minimum": 1,
+@tool("run_wait", "Wait for the run's state to change or new steps to arrive. A run that is "
+      "working is waited on up to max_wait_s seconds (at most 55); a run that waits for the "
+      "operator may be waited on until they act. The result says what to do next.", obj(run_id=ID, max_wait_s={"type": "integer", "minimum": 1,
                                                             "maximum": 55}))
 def run_wait(args: dict) -> str:
     _driving()
