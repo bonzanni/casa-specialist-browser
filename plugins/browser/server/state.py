@@ -1027,6 +1027,16 @@ def take_beat(run_id: str, now: float, min_gap_s: float) -> int | None:
         return n
 
 
+def last_beat(run_id: str) -> float | None:
+    """When the run's last progress line was taken, or None for a run with none."""
+    con = _connect()
+    try:
+        row = con.execute("SELECT at FROM beats WHERE run_id = ?", (run_id,)).fetchone()
+    finally:
+        con.close()
+    return None if row is None else row[0]
+
+
 def mark_reported(reference: str, outcome: str) -> None:
     with _tx() as con:
         con.execute("UPDATE deliveries SET reported = ? WHERE reference = ?",

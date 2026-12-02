@@ -733,12 +733,20 @@ def _recent_steps(client, run_id: str) -> list[dict]:
 def _live_unsent(run_id: str, entry: dict) -> bool:
     """The run waits for the operator in a live view nothing showed them the way to: its
     button was withheld, or none was sent and the view was not opened from a question.
-    `unknown` (a Casa restart forgot the outcome) is not a button known lost."""
+    `unknown` (a Casa restart forgot the outcome) is not a button known lost.
+
+    In the specialist's own chat session the caller is then told to say, in a progress line,
+    where the view waits, and to wait: a progress line taken after the withheld button means
+    the operator has been told, and the run is waited on like any other in a live view."""
     if entry["state"] != "waiting_live":
         return False
     link = state.latest_link(run_id)
-    return (link.status == "withheld" if link is not None
-            else entry.get("pending_question") is None)
+    if link is None:
+        return entry.get("pending_question") is None
+    if link.status != "withheld":
+        return False
+    told = state.last_beat(run_id) if session.in_tree() else None
+    return told is None or told <= link.deposited_at
 
 
 def _run_report(run_id: str, client, entry: dict, *, last_answer: bool = True,

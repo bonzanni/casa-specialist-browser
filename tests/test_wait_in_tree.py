@@ -266,6 +266,38 @@ def test_a_live_link_that_did_not_arrive(tree, live_page):
     assert len(tree.app.posts("/live")) == 1     # the app takes no second request for a view
 
 
+def test_it_waits_once_the_operator_was_told_where_the_view_is(tree, pipe, live_page,
+                                                               monkeypatch):
+    """The button to the live view did not arrive, and the wait said so. Once a progress line
+    has gone out after it, the operator knows where the view waits: the next wait waits."""
+    run = _live_asked(tree, "withheld")
+    unsent = copy_text.TREE_FORM["LIVE_UNSENT"]
+    assert tree.ok("run_wait", run_id=run, max_wait_s=30).split("\n")[-1] == unsent
+    out = json.loads(tree.ok("progress", run_id=run,
+                             text="The live view waits for you on Casa Browser's page."))
+    assert out["beat"] and out["note"] == copy_text.BEAT_SENT
+    # a caller that cannot be told the call is alive gets its answer within max_wait_s
+    started = time.monotonic()
+    lines = tree.ok("run_wait", run_id=run, max_wait_s=1).split("\n")
+    assert time.monotonic() - started >= 0.8
+    assert lines[0] == f"Run {run}: waiting_live." and unsent not in lines
+    assert lines[-2:] == [copy_text.TREE_FORM["LIVE_WAITING"], copy_text.WAIT_AGAIN]
+    srv = pipe()
+    waiting = srv.ask("run_wait", run_id=run, max_wait_s=1)
+    assert srv.waits(waiting, 0.3)
+    tree.app.set_state(run, "live")              # they found the view
+    assert srv.waits(waiting, 0.3)
+    tree.app.set_state(run, "running")           # Done
+    assert srv.text(waiting).split("\n")[0] == f"Run {run}: running."
+    assert len(tree.app.posts("/live")) == 1
+
+    # outside that session a progress line changes nothing: the turn is told once more
+    monkeypatch.delenv("CASA_SESSION_KIND")
+    run = _live_asked(tree, "withheld")
+    tree.ok("progress", run_id=run, text="Still on it.")
+    assert copy_text.LIVE_UNSENT in tree.ok("continue_run", run_ref=run).split("\n")
+
+
 # -- a run that waits its turn -------------------------------------------------------------
 
 def test_a_queued_run_is_waited_for(tree, pipe):
