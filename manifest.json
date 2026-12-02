@@ -15,12 +15,12 @@
     {
       "kind": "plugin/implementation",
       "identifier": "browser",
-      "digest": "sha256:3db6c8bd590aaf81c1fd2591a616eaabf52b0c927a2b7cc2b941e22d54caf6fb",
+      "digest": "sha256:1704d8ac7ea18dc4ce0b5284aef98b63edcc427c1c7404d47b74dff1f6e64313",
       "source": {
         "type": "bundled",
         "path": "plugins/browser"
       }
     }
   ],
-  "checksum": "sha256:2645e1dbdeaa2d29e509d3d75eaf3237386f2d3f04ca0d34d2150fbc66ef7aa3"
+  "checksum": "sha256:13e81a8d8d16cafde4701b8c90e63e20e5c861b543176f297428ff32a5487405"
 }

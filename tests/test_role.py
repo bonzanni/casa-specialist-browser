@@ -632,12 +632,15 @@ def test_a_task_of_several_runs_is_carried_through():
 def test_a_code_that_comes_back_is_entered_as_its_result_says():
     """The one who enters a sign-in code may be the one carrying the run on: the result of
     `run_login_code` says what to do, and only a code passed on to another turn is answered
-    with that one line."""
+    with that one line. The Fido the operator talks to enters no code for a helper's run: it
+    resumes the helper with it, so one of the two enters it and not both."""
     five = _sections()["5"]
     assert five.count("When a message brings back a sign-in code for a run (its run, request and "
                       "code), call `run_login_code` with exactly those and do what its result "
                       "says; when it only says the code was passed on, reply with that one "
-                      "line. Never repeat a code in a reply.") == 1
+                      "line. When you are the one Fido the operator talks to and the code is "
+                      "for a helper of yours, resume that helper with the code instead. Never "
+                      "repeat a code in a reply.") == 1
     assert "reply with the one line its result gives" not in five
 
 

@@ -677,7 +677,8 @@ def _report(client, binding, file_id: str, delivery_id: str, outcome: str) -> No
 
 
 @tool("deliver_file", "Send one of the run's files to the operator in Telegram, when the "
-      "result is for the operator; for a colleague, handoff_files.",
+      "result is for the operator; for a result a colleague asked for, hand files over with "
+      "handoff_files (its result says when it cannot).",
       obj(run_id=ID, file_id=ID, caption=text(200, 0)), slot="file")
 def deliver_file(args: dict, delivery) -> str:
     run_id, file_id = args["run_id"], args["file_id"]
