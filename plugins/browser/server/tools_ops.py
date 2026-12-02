@@ -475,7 +475,10 @@ def _applied_receipt(ans: state.AnswerTap) -> str:
     if ans.receipt is not None:
         return ans.receipt                      # the first answer's receipt, nothing again
     run_id = ans.payload["run_id"]
-    state.take_lease(run_id)                    # the sweep leaves the run to this tap
+    if not state.run_in_tree(run_id):
+        # the sweep leaves the run to this tap. A marked run keeps its owner: this process
+        # lives for the seconds the tap takes
+        state.take_lease(run_id)
     try:
         receipt = _apply_owned(ans, compatible_client())
     except AppError:

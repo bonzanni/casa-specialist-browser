@@ -30,6 +30,7 @@ import continuation
 import copy_text
 import deliveries
 import judge
+import session
 import state
 import tooling
 import wire
@@ -277,7 +278,8 @@ def _driving() -> None:
     """A driving call (observe, act, search, wait, download) is refused with the wrap-up
     sentence once the turn has used its steps (`continuation.STEP_BOUND`, every call counted);
     finishing, files, sources and progress still run. Past the turn bound the prelude's
-    sentence ends the turn instead (no finishing there)."""
+    sentence ends the turn instead (no finishing there). Neither bound exists in the
+    specialist's own chat session; the loop catch (a run's calls over its whole life) does."""
     if continuation.check_turn_bound(None) is not None:
         return
     if tooling.run_calls > continuation.LOOP_BOUND:
@@ -453,8 +455,12 @@ def submit(key: str, client) -> str:
             return copy_text.SUBMIT_PARTIAL.format(done=len(started), total=len(bodies))
         started.append(run_id)
     state.finish_pending_admission(key, "submitted")
+    # the request is carried to its end the way it starts here: marked once, never moved
+    state.set_request_tree(key, session.in_tree())
     first = next((r for r in started if not state.is_terminal(r)), started[0])
     continuation.take(first)
+    if session.in_tree():
+        state.own(first)                 # every run of the request is this process's
     _cursor.setdefault(first, 0)
     # the operator's Start continues in a fresh turn whose task holds none of their words:
     # the run it drives is briefed here, as a continuation of a run is
@@ -740,7 +746,9 @@ def _continue_run_id(run_id: str, client_factory) -> str:
         _cursor[run_id] = events[-1]["seq"]
     else:
         _cursor.setdefault(run_id, 0)
-    stalled = _stall_check(client, run_id, entry["state"], events[-1] if events else None)
+    # one process carries a marked run and knows what it did on it: no wake, no stall
+    stalled = (not session.in_tree()
+               and _stall_check(client, run_id, entry["state"], events[-1] if events else None))
     if stalled:
         return " ".join([copy_text.STALLED + _queue_next(binding), *lines])
     spec = binding.spec
@@ -770,7 +778,8 @@ def _continue_run_id(run_id: str, client_factory) -> str:
       "(\"Continue browsing run <run_ref>.\"). Returns where the run stands.",
       obj(run_ref={"type": "string", "minLength": 1, "maxLength": 80,
                    "pattern": r"^[A-Za-z0-9_:.-]{1,80}$"}),
-      ending=copy_text.CONTINUATION_ENDING)
+      # in the specialist's own chat session no call is a continuation turn's
+      ending=lambda: None if session.in_tree() else copy_text.CONTINUATION_ENDING)
 def continue_run(args: dict) -> str:
     return _continue(args["run_ref"])
 
@@ -778,10 +787,19 @@ def continue_run(args: dict) -> str:
 def _continue(ref: str) -> str:
     if continuation.ref_stopped(ref):
         raise Refused(copy_text.STOPPED)        # no app call, no POST
+    kind, _, rest = ref.partition(":")
+    if rest and kind in ("admission", "request", "intent"):
+        # a request is driven only the way it was started; and these references are for the
+        # task Casa writes into a continuation turn, which a marked request never gets
+        marked = state.ref_in_tree(ref)
+        refusal = continuation.other_kind(marked)
+        if refusal is not None:
+            raise Refused(refusal)
+        if marked:
+            raise Refused(copy_text.NAME_THE_RUN)
     bound = continuation.check_turn_bound(None)
     if bound is not None:
         return bound
-    kind, _, rest = ref.partition(":")
     if rest and kind == "admission":
         return _continue_admission(rest, compatible_client)
     if rest and kind == "request":
@@ -1275,7 +1293,10 @@ def request_login_code(args: dict) -> str:
 def run_login_code(args: dict) -> str:
     """In the run's own turn, like any run step. From another turn (the requester's answer to
     `request_login_code`) only with that request's token and requester, and nothing else of the
-    run: the code goes in, the run's own turn carries on (the fast path; the sweep otherwise)."""
+    run: the code goes in, the run's own turn carries on (the fast path; the sweep otherwise).
+    In the specialist's own chat session every call on a marked run is the run's own: whoever
+    of the session has the code enters it, with no token. An unmarked run keeps the token
+    there too."""
     run_id = args["run_id"]
     continuation.refuse_if_stopped(run_id)
     bound = continuation.check_turn_bound(run_id)
@@ -1285,7 +1306,9 @@ def run_login_code(args: dict) -> str:
     if binding is None:
         raise Refused(copy_text.UNKNOWN_RUN)
     who = continuation.current_requester()
-    own = who.binding_ref == binding.binding_ref
+    # a marked run is every caller's in the specialist's own chat session: no request token
+    own = (who.binding_ref == binding.binding_ref
+           or (session.in_tree() and state.run_in_tree(run_id)))
     if own:
         binding, client = _prelude(run_id)
         site_id = (_active(client).get(run_id) or {}).get("code_site")
@@ -1590,6 +1613,8 @@ def run_cancel(args: dict) -> str:
       "requester's runs still going, and any notices for the operator.",
       obj(), slot="notice")
 def browser_status(args: dict, delivery) -> str:
+    """A look: it passes no gate, so it claims no run, in any session (a session that only
+    looks at what is going must not become the owner of what another one left)."""
     who = continuation.current_requester()
     notes = deliveries.settle_deliveries(who.binding_ref)
     client = compatible_client()

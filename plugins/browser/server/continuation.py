@@ -7,6 +7,14 @@ or once `TURN_BOUND_S` has passed; a fresh Fido turn then continues it,
 queued by the operator's tap or by the plugin (the fast path), or found
 by Casa's once-a-minute sweep, which is what correctness rests
 on: a fast-path failure is ignored.
+
+The specialist's own chat session is the exception (`session.in_tree`): its
+process lives as long as the session and carries a request it started from the
+first call to the last. Such a request is marked (`state.run_in_tree`). It has
+no turn bound and no step bound, Casa is never asked to continue it (`queue`),
+and it is driven only from that kind of session, as every other request is
+driven only from its own turns (`require_binding`). The process that last passed
+the gate for one of its runs owns the request (`state.own`).
 """
 from __future__ import annotations
 
@@ -17,6 +25,7 @@ import time
 import app_client
 import casa_broker
 import copy_text
+import session
 import state
 import tooling
 import wire
@@ -38,6 +47,9 @@ def turn_elapsed() -> float:
 
 
 def turn_remaining() -> float:
+    """The seconds this turn has left; without end in the specialist's own chat session."""
+    if session.in_tree():
+        return float("inf")
     return TURN_BOUND_S - turn_elapsed()
 
 
@@ -52,7 +64,8 @@ app_client.turn_over = _turn_over
 #: a session cut there loses its answer. Every call of this turn counts (`tooling.call`, one
 #: plugin process per turn), since each takes a model turn; past this many, the driving tools
 #: are refused so the turn hands over with turns left. Reaching it loses nothing: a fresh turn
-#: carries on in the same conversation.
+#: carries on in the same conversation. Not in the specialist's own chat session, whose one
+#: process counts the calls of every turn it ever serves.
 STEP_BOUND = 400
 #: A run's tool calls across all its turns (`state.count_call`). This catches a loop, not a long
 #: job, which stays well below it. Past it, driving is refused with `FINISH_NOW`.
@@ -61,8 +74,8 @@ LOOP_BOUND = 2000
 
 def check_step_bound() -> str | None:
     """The wrap-up sentence once this turn has made more than `STEP_BOUND` calls (the one now
-    running included), else None."""
-    if tooling.calls_made > STEP_BOUND:
+    running included), else None. Never in the specialist's own chat session."""
+    if not session.in_tree() and tooling.calls_made > STEP_BOUND:
         return copy_text.END_TURN_STEPS
     return None
 
@@ -70,8 +83,9 @@ def check_step_bound() -> str | None:
 def check_turn_bound(run_id: str | None = None) -> str | None:
     """The end-turn sentence once this turn has run `TURN_BOUND_S`, else None. The first time, the
     run this turn drives is queued for a fresh turn, which Casa starts once this one has
-    left the specialist's desk, rather than at the sweep's next minute."""
-    if turn_elapsed() >= TURN_BOUND_S:
+    left the specialist's desk, rather than at the sweep's next minute. Never in the
+    specialist's own chat session, whose process is as old as the session."""
+    if not session.in_tree() and turn_elapsed() >= TURN_BOUND_S:
         _hand_over()
         return copy_text.END_TURN_BOUND
     return None
@@ -102,18 +116,42 @@ def current_requester() -> casa_broker.Requester:
     return casa_broker.requester()
 
 
+def other_kind(marked: bool) -> str | None:
+    """The refusal for a call on a request that the other kind of session carries on, else
+    None: a request is driven only the way it was started."""
+    if marked == session.in_tree():
+        return None
+    return copy_text.DRIVEN_BY_TURNS if session.in_tree() else copy_text.DRIVEN_IN_CHAT
+
+
 def require_binding(run_id: str, *, operators: bool = False) -> state.RunBinding:
-    """The run's stored binding, which must be the binding this call serves;
-    else refused before any app call. `operators`: a call from the operator's own
-    request (`operator_resident`) may act on any run, since every run here is theirs (Casa
-    serves one operator); a specialist's call stays on its own binding."""
+    """The gate every call on a run passes, before any app call; the run's stored binding.
+
+    First, a run the other kind of session carries on is refused (`other_kind`), with no
+    call to Casa and nothing written. Then the binding this call serves must be the run's
+    own. `operators`: a call from the operator's own request (`operator_resident`) may act
+    on any run, since every run here is theirs (Casa serves one operator), whichever kind of
+    session carries it on; a specialist's call stays on its own binding.
+
+    In the specialist's own chat session a marked run is accepted whoever of the session
+    calls (each is the same role serving the same operator). The call then claims the run's
+    request for this process (`state.own`) and is recorded as serving the run
+    (`tooling.serve`). Nothing is written for a refused call or for an unmarked run."""
     binding = state.run_binding(run_id)
     if binding is None:
         raise Refused(copy_text.UNKNOWN_RUN)
+    marked = state.run_in_tree(run_id)
+    refusal = None if operators else other_kind(marked)
+    if refusal is not None:
+        raise Refused(refusal)
+    ours = marked and session.in_tree()
     who = current_requester()
-    if who.binding_ref != binding.binding_ref and not (
+    if not ours and who.binding_ref != binding.binding_ref and not (
             operators and who.requester_kind == "operator_resident"):
         raise Refused(copy_text.NOT_YOUR_RUN)
+    if ours:
+        state.own(run_id)
+        tooling.serve(run_id)
     return binding
 
 
@@ -141,8 +179,10 @@ def ref_stopped(run_ref: str) -> bool:
 
 def queue(binding_ref: str, run_ref: str, reason: str) -> str | None:
     """The fast path; a failure is logged by its code word and ignored (the
-    sweep recovers the run). A request the operator stopped is never queued."""
-    if ref_stopped(run_ref):
+    sweep recovers the run). A request the operator stopped is never queued. Neither is a
+    marked request, from any process (a tap's and the sweep's included): the specialist's
+    own chat session carries it on, and no new turn is ever asked for it."""
+    if ref_stopped(run_ref) or state.ref_in_tree(run_ref):
         return None
     try:
         return casa_broker.request_continuation(binding_ref, run_ref, reason)
@@ -152,7 +192,12 @@ def queue(binding_ref: str, run_ref: str, reason: str) -> str | None:
 
 
 def take(run_id: str) -> None:
+    """This turn drives the run: its lease, and the run the turn bound hands on. Nothing in
+    the specialist's own chat session, where the gate claims a marked run (`require_binding`)
+    and no run is handed on."""
     global _driven
+    if session.in_tree():
+        return
     _driven = run_id
     state.take_lease(run_id)
 

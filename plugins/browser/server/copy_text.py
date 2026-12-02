@@ -142,6 +142,13 @@ POST_CARD_FIRST = "Post the question first: post_question."
 SEND_LINK_FIRST = "Send the live-view link first (request_live_view)."
 UNKNOWN_RUN = "Fido has no record of that run."
 NOT_YOUR_RUN = "That run belongs to another request."
+#: a request is carried to its end by the kind of session that started it: the specialist's
+#: own chat session, or the request's own turns; the other kind is refused
+DRIVEN_IN_CHAT = ("Only Fido's own chat session can carry this run on; this turn cannot "
+                  "drive it.")
+DRIVEN_BY_TURNS = ("This run is carried on by its own turns and continues by itself: leave it "
+                   "to them.")
+NAME_THE_RUN = "Name the run itself: browser_status lists the runs that are going."
 NO_SUCH_SITE = "Casa Browser has no site {site_id}; browser_status lists the sites."
 SITE_RULE_ACCOUNT = ("An account run needs at least one of the operator's sites with account "
                      "access.")

@@ -16,7 +16,8 @@ What it holds:
 * **run intents** — written before the `POST /v1/runs` that creates the run,
   then attached to the app's run id;
 * **admission requests** — one row per `start_runs` call, keyed by the
-  plugin's `request_key`, written before Casa is asked;
+  plugin's `request_key`, written before Casa is asked; its `tree` mark says
+  the request was started from the specialist's own chat session;
 * **stop seals** — one row per request the operator stopped, written
   before any network call; Fido's own code never drives, wakes or tells a sealed request;
 * **files** issued to a run; **driving leases** (the process driving a run);
@@ -131,7 +132,8 @@ _ADDED_COLUMNS = (("deliveries", "deposited_at", "REAL NOT NULL DEFAULT 0"),
                   ("taps", "progress", "TEXT"), ("taps", "answer", "TEXT"),
                   ("taps", "receipt", "TEXT"), ("taps", "owner_pid", "INTEGER"),
                   ("taps", "owner_start", "TEXT"), ("taps", "owner_at", "REAL"),
-                  ("taps", "settled_at", "REAL"))
+                  ("taps", "settled_at", "REAL"),
+                  ("admissions", "tree", "INTEGER NOT NULL DEFAULT 0"))
 
 #: The schema's version is derived from its text, so any edit to the schema (a new table, a new
 #: added column) migrates an older database in place on its next connection. A hand-kept number can
@@ -912,6 +914,45 @@ def finish_pending_admission(request_key: str, outcome: str) -> None:
                     (outcome, request_key))
 
 
+# -- a request driven in a tree ---------------------------------------------------------
+# A request started from the specialist's own chat session is marked when its runs are
+# posted, and the mark never moves: one process carries such a request to its end, with no
+# turn bound, and Casa is never asked to continue it. Every other request keeps mark 0.
+
+def set_request_tree(request_key: str, tree: bool) -> None:
+    with _tx() as con:
+        con.execute("UPDATE admissions SET tree = ? WHERE request_key = ?",
+                    (1 if tree else 0, request_key))
+
+
+def run_in_tree(run_id: str) -> bool:
+    """The run's request is marked; False for a run this plugin has no record of."""
+    con = _connect()
+    try:
+        row = con.execute("SELECT a.tree FROM intents i JOIN admissions a ON a.request_key = "
+                          "i.request_group WHERE i.run_id = ?", (run_id,)).fetchone()
+    finally:
+        con.close()
+    return bool(row and row[0])
+
+
+def ref_in_tree(run_ref: str) -> bool:
+    """A continuation reference (a run id, `request:`, `intent:` or `admission:`) that names
+    a marked request; False for one that names nothing."""
+    kind, _, rest = run_ref.partition(":")
+    where = {"request": "request_key = ?",
+             "intent": "request_key = (SELECT request_group FROM intents WHERE request_id = ?)",
+             "admission": "confirmation_id = ?"}.get(kind) if rest else None
+    if where is None:
+        return run_in_tree(run_ref)
+    con = _connect()
+    try:
+        row = con.execute(f"SELECT tree FROM admissions WHERE {where}", (rest,)).fetchone()
+    finally:
+        con.close()
+    return bool(row and row[0])
+
+
 # -- files ------------------------------------------------------------------------------
 
 class FileMeta(NamedTuple):
@@ -1016,6 +1057,31 @@ def take_lease(run_id: str) -> None:
     with _tx() as con:
         con.execute("INSERT OR REPLACE INTO leases (run_id, pid, start_time, taken_at) "
                     "VALUES (?, ?, ?, ?)", (run_id, pid, start, time.time()))
+
+
+def own(run_id: str) -> None:
+    """This process becomes the owner of the run's request: its lease (`take_lease`'s row) is
+    written for every run of that request that has not ended."""
+    pid = os.getpid()
+    start = _start_time(pid) or ""
+    with _tx() as con:
+        con.execute("INSERT OR REPLACE INTO leases (run_id, pid, start_time, taken_at) "
+                    "SELECT o.run_id, ?, ?, ? FROM intents i JOIN intents o "
+                    "ON o.request_group = i.request_group WHERE i.run_id = ? "
+                    "AND o.run_id IS NOT NULL AND o.terminal = 0",
+                    (pid, start, time.time(), run_id))
+
+
+def owner_alive(run_id: str) -> bool:
+    """True while the process that holds the run's lease is still running (same pid, same
+    start time), however old the lease is."""
+    con = _connect()
+    try:
+        row = con.execute("SELECT pid, start_time FROM leases WHERE run_id = ?",
+                          (run_id,)).fetchone()
+    finally:
+        con.close()
+    return row is not None and bool(row[1]) and _start_time(row[0]) == row[1]
 
 
 # -- wakes and touches ------------------------------------------------------------

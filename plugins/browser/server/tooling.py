@@ -31,13 +31,16 @@ import json
 import re
 import threading
 import time
+from collections.abc import Callable
 
 import copy_text
 from app_client import AppError, sentence_for
 from casa_broker import BrokerFailed, DepositFailed
 
 TOOLS: dict[str, dict] = {}
-#: the calls this process has served: one process per turn, so this turn's (the step bound)
+#: the calls this process has served. A process outside the specialist's own chat session
+#: serves one turn, so there this is the turn's count (the step bound); that session's process
+#: serves every turn of the session, and the step bound does not apply in it
 calls_made = 0
 #: a longer result is cut: above 50,000 characters the CLI moves it to a file Fido cannot open
 MAX_RESULT_CHARS = 48_000
@@ -59,11 +62,15 @@ class _Call(threading.local):
         self.cancel: threading.Event | None = None
         #: tells the caller a waiting call is alive; None when the caller gave no way to
         self.progress = None
+        #: the run this call serves (`serve`), until the call ends
+        self.run: str | None = None
 
 
 _CALL = _Call()
 #: the threads now inside `pause`: they hold no lock
 _PAUSED: set[int] = set()
+#: thread -> the run its call serves now (`serve`)
+_SERVED: dict[int, str] = {}
 
 
 def __getattr__(name: str):
@@ -105,6 +112,27 @@ def bind(cancel: threading.Event | None, progress) -> None:
 def has_progress() -> bool:
     """Whether the call this thread serves can tell its caller that it is alive."""
     return _CALL.progress is not None
+
+
+def serve(run_id: str) -> None:
+    """The call this thread is answering serves this run, from now until the call ends."""
+    _CALL.run = run_id
+    _SERVED[threading.get_ident()] = run_id
+
+
+def served_run() -> str | None:
+    """The run the call this thread is answering serves, or None."""
+    return _CALL.run
+
+
+def in_flight(run_id: str) -> bool:
+    """Whether some call of this process serves the run now, on any thread."""
+    return run_id in list(_SERVED.values())
+
+
+def _served_no_more() -> None:
+    _CALL.run = None
+    _SERVED.pop(threading.get_ident(), None)
 
 
 def paused(ident: int | None) -> bool:
@@ -260,9 +288,10 @@ def obj(required: list[str] | None = None, **props) -> dict:
 # -- registration and dispatch --------------------------------------------------------------
 
 def tool(name: str, description: str, schema: dict, *, slot: str | None = None,
-         ending: str | None = None, receipt: bool = False):
+         ending: str | Callable[[], str | None] | None = None, receipt: bool = False):
     """Register a tool. `ending`, when given, is appended as the last line of
-    EVERY result of the tool — argument errors and failures included. A
+    EVERY result of the tool — argument errors and failures included; a function
+    is asked at each result and may answer None (no last line this time). A
     `receipt` tool's result is JSON Casa itself parses: no note is added to it, and it is never
     cut."""
     def register(fn):
@@ -276,7 +305,15 @@ def call(name: str, arguments) -> tuple[str, bool]:
     """Run one tool: `(text, is_error)`. The ONLY producer of a tool's result:
     every outcome — an argument of any wrong type, a refusal, a failure, a
     result — goes through `_finish`, so a delivering tool always answers its
-    envelope and a tool with an ending always ends with it."""
+    envelope and a tool with an ending always ends with it. The run the call
+    served (`serve`) is let go when it ends, answered or cancelled."""
+    try:
+        return _answer(name, arguments)
+    finally:
+        _served_no_more()
+
+
+def _answer(name: str, arguments) -> tuple[str, bool]:
     global calls_made
     calls_made += 1                     # every call takes a model turn, refused or not
     _CALL.run_calls, _CALL.image = 0, None
@@ -366,6 +403,9 @@ def _finish(spec: dict, delivery: "Delivery | None", text_: str, is_error: bool,
     notes.clear()
     if delivery is not None:
         text_ = delivery.envelope(text_)
-    if ending and spec.get("ending"):
-        text_ = f"{text_}\n{spec['ending']}"
+    last = spec.get("ending") if ending else None
+    if callable(last):
+        last = last()
+    if last:
+        text_ = f"{text_}\n{last}"
     return text_, is_error
