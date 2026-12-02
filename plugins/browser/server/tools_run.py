@@ -448,9 +448,11 @@ def submit(key: str, client) -> str:
     reuses its request id, which the app deduplicates), attach each run.
 
     The request is marked here, before its first run exists, by the kind of session that
-    creates it, and in the specialist's own chat session each run is this process's from the
-    moment it is attached: a request created only in part is marked and owned all the same,
-    and the sweep never finds a run of it to name for a turn."""
+    creates it, and in the specialist's own chat session the request is this process's from
+    that moment: a request created only in part is marked and owned all the same, a run of
+    it that the sweep attaches later included, and the sweep never finds a run of it to
+    name for a turn. Nothing there creates a missing run later, so a batch that could not
+    all be created is closed as it stands (`_part_started`)."""
     row = state.claim_pending_admission(key)
     if row is None:
         current = state.admission(key)
@@ -488,8 +490,9 @@ def submit(key: str, client) -> str:
         try:
             run_id = _post_run(client, body)
         except AppError:
-            return copy_text.say("SUBMIT_PARTIAL").format(done=len(started),
-                                                          total=len(bodies))
+            if tree:
+                return _part_started(key, started, len(bodies))
+            return copy_text.SUBMIT_PARTIAL.format(done=len(started), total=len(bodies))
         started.append(run_id)
         if tree:
             state.own(run_id)            # this process's from here on, with those before it
@@ -504,6 +507,22 @@ def submit(key: str, client) -> str:
     spec = next(b for b, r in zip(bodies, started) if r == first)
     return "\n".join([copy_text.STARTED.format(n=len(started), ids=", ".join(started),
                                                 first=first), *_task_lines(spec)])
+
+
+def _part_started(key: str, started: list[str], total: int) -> str:
+    """In the specialist's own chat session, a batch one of whose creates failed: the runs
+    not created are recorded as never started and the request's submission is closed, so
+    the request is the runs that started (its next run, its place in Casa's Stop list, its
+    end). The sentence names those runs, or says that there are none."""
+    state.end_unstarted(key)
+    state.finish_pending_admission(key, "submitted")
+    if not started:
+        return copy_text.NONE_STARTED.format(total=total)
+    first = next((r for r in started if not state.is_terminal(r)), started[0])
+    state.own(first)
+    _cursor.setdefault(first, 0)
+    return copy_text.say("SUBMIT_PARTIAL").format(done=len(started), total=total,
+                                                  ids=", ".join(started), first=first)
 
 
 def _task_lines(spec: dict) -> list[str]:
@@ -1947,21 +1966,28 @@ def _tasks(row: state.PendingAdmission) -> list[str]:
 
 def _listing() -> dict:
     """The requests that are running: admitted, not sealed, with a run in the app's active
-    listing or an intent not yet created. A request still waiting for the operator's Start is not listed."""
+    listing or an intent not yet created. A request still waiting for the operator's Start is not listed.
+    A run recorded as never started (`state.end_unstarted`) is no part of its request here:
+    neither its task nor a reason to list the request."""
     sealed = state.sealed_requests()
     rows = [r for r in state.admitted_requests() if r.request_key not in sealed]
     active = _active(compatible_client()) if rows else {}
+    intents = {r.binding.request_id: r for r in state.all_intents()} if rows else {}
     out = []
     for row in rows:
-        live, starting = [], False
-        for request_id in row.request_ids:
-            intent = state.intent(request_id)
-            if intent is None or intent.run_id is None:
+        live, starting, tasks = [], False, []
+        for request_id, task in zip(row.request_ids, _tasks(row)):
+            intent = intents.get(request_id)
+            run_id = None if intent is None else intent.binding.run_id
+            if run_id is None and intent is not None and intent.terminal:
+                continue
+            tasks.append(task)
+            if run_id is None:
                 starting = True
-            elif intent.run_id in active:
-                live.append(active[intent.run_id]["state"])
+            elif run_id in active:
+                live.append(active[run_id]["state"])
         if live or starting:
-            out.append({"ref": f"request:{row.request_key}", "tasks": _tasks(row),
+            out.append({"ref": f"request:{row.request_key}", "tasks": tasks,
                         "state": live[0] if live else "starting"})
     return {"requests": out}
 

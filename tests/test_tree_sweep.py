@@ -19,6 +19,7 @@ import copy_text
 import state
 import tools_run
 from conftest import SERVER, admitted_run
+from test_tree_mode import _in_another_process
 from treewait import Child, gone_process, lease_aged, with_card
 
 _OWNER = ("import sys; sys.path.insert(0, %r); import state; state.own(%r); "
@@ -57,12 +58,16 @@ def owner():
 
 
 def _disown(*runs: str) -> None:
-    """Every run's lease names a process that has ended."""
+    """The owner of every run's request, and every run's lease, name a process that has
+    ended."""
     pid = gone_process()
     with state._tx() as con:
         for run in runs:
             con.execute("INSERT OR REPLACE INTO leases (run_id, pid, start_time, taken_at) "
                         "VALUES (?, ?, '1', ?)", (run, pid, time.time()))
+            con.execute("UPDATE admissions SET owner_pid = ?, owner_start = '1' WHERE tree = 1 "
+                        "AND request_key = (SELECT request_group FROM intents WHERE run_id = ?)",
+                        (pid, run))
     assert not any(state.owner_alive(run) for run in runs)
 
 
@@ -292,6 +297,56 @@ def test_a_stopped_request_is_left_to_its_stop(tree, monkeypatch):
         assert out == {"runs": []}
         _untouched(tree, run, "running")
     assert tree.app.posts("/cancel") == []
+
+
+# -- a run the sweep attaches --------------------------------------------------------------------
+# The app keeps a run before it answers its create. When that answer is lost, `start_runs`
+# counts the run as not started and this plugin does not know its id; the sweep finds it in
+# the app's listing a minute later. It belongs to the session that started its request.
+
+_ONE = [{"mode": "account", "sites": [{"site_id": "s1", "access": "account"}],
+         "task_kind": "invoice", "task_text": "Download the invoice.",
+         "result_expectation": "A PDF."}]
+
+
+def _attached_by_the_sweep(env, monkeypatch, now: float) -> str:
+    """The one run the app holds, which this plugin did not know: a pass of the sweep
+    attaches it to its request; the run."""
+    (run,) = env.app.runs
+    assert state.run_binding(run) is None and state.tree_requests()
+    env.app.set_state(run, "running")                 # the app starts a run as soon as it has it
+    assert _pass(env, monkeypatch, now) == {"runs": []}
+    assert state.run_binding(run) is not None and state.run_in_tree(run)
+    return run
+
+
+def test_a_run_attached_later_belongs_to_the_session_that_started_its_request(tree, monkeypatch):
+    tree.app.lose_create_replies = 1
+    assert tree.ok("start_runs", runs=_ONE) == copy_text.NONE_STARTED.format(total=1)
+    now = time.time()
+    run = _attached_by_the_sweep(tree, monkeypatch, now)
+    assert state.owner_alive(run)                     # this process started the request
+    for later in (700, 2 * 3600):
+        assert _pass(tree, monkeypatch, now + later) == {"runs": []}
+        _untouched(tree, run, "running")
+
+
+def test_a_run_attached_later_is_ended_once_that_session_is_gone(tree, monkeypatch):
+    tree.app.lose_create_replies = 1
+    # the session's own process starts the request, and ends
+    text, is_error = _in_another_process("start_runs", {"runs": _ONE}, main=True)
+    assert not is_error and text == copy_text.NONE_STARTED.format(total=1)
+    now = time.time()
+    run = _attached_by_the_sweep(tree, monkeypatch, now)      # the pass that first misses it
+    assert not state.owner_alive(run)
+    _pass(tree, monkeypatch, now + 600)
+    _untouched(tree, run, "running")
+    out = _pass(tree, monkeypatch, now + 700)
+    assert _cancels(tree, run) == 1 and tree.app.runs[run]["state"] == "cancelled"
+    assert state.is_terminal(run) and state.owner_gone_ended(run)
+    assert out == {"runs": [], "ended": [_request(run)]}
+    _pass(tree, monkeypatch, now + 760)
+    assert _cancels(tree, run) == 1
 
 
 # -- what the sweep still does for a marked request ----------------------------------------------

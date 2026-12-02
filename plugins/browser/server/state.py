@@ -17,7 +17,8 @@ What it holds:
   then attached to the app's run id;
 * **admission requests** — one row per `start_runs` call, keyed by the
   plugin's `request_key`, written before Casa is asked; its `tree` mark says
-  the request was started from the specialist's own chat session;
+  the request was started from the specialist's own chat session, and such a
+  request names the process that owns it (its every run, whenever attached);
 * **stop seals** — one row per request the operator stopped, written
   before any network call; Fido's own code never drives, wakes or tells a sealed request;
 * **files** issued to a run; **driving leases** (the process driving a run);
@@ -138,7 +139,9 @@ _ADDED_COLUMNS = (("deliveries", "deposited_at", "REAL NOT NULL DEFAULT 0"),
                   ("taps", "owner_start", "TEXT"), ("taps", "owner_at", "REAL"),
                   ("taps", "settled_at", "REAL"),
                   ("admissions", "tree", "INTEGER NOT NULL DEFAULT 0"),
-                  ("taps", "told", "INTEGER NOT NULL DEFAULT 0"))
+                  ("taps", "told", "INTEGER NOT NULL DEFAULT 0"),
+                  ("admissions", "owner_pid", "INTEGER"),
+                  ("admissions", "owner_start", "TEXT"))
 
 #: The schema's version is derived from its text, so any edit to the schema (a new table, a new
 #: added column) migrates an older database in place on its next connection. A hand-kept number can
@@ -723,7 +726,8 @@ def put_intent(request_id: str, binding_ref: str, requester_id: str, requester_k
 
 def attach_run(request_id: str, run_id: str) -> bool:
     """Bind the intent to the app's run id; True when it is (now) bound to
-    exactly that run. An intent is never re-pointed at another run."""
+    exactly that run. An intent is never re-pointed at another run. One recorded as
+    not started (`end_unstarted`) whose run the app holds after all is a run again."""
     with _tx() as con:
         row = con.execute("SELECT run_id FROM intents WHERE request_id = ?",
                           (request_id,)).fetchone()
@@ -734,7 +738,7 @@ def attach_run(request_id: str, run_id: str) -> bool:
                                 (run_id,)).fetchone()
             if taken:
                 return False
-            con.execute("UPDATE intents SET run_id = ? WHERE request_id = ?",
+            con.execute("UPDATE intents SET run_id = ?, terminal = 0 WHERE request_id = ?",
                         (run_id, request_id))
             return True
         return row[0] == run_id
@@ -823,6 +827,15 @@ def _answer_ended(con, run_id: str) -> None:
     """v0.1.27: the run ended, by whatever path: its answer's finish is no longer owed."""
     con.execute("UPDATE answered SET finished_at = ? WHERE run_id = ? AND finished_at IS NULL",
                 (time.time(), run_id))
+
+
+def end_unstarted(request_key: str) -> None:
+    """The request's runs that were never created will not be: each such intent is ended, so
+    the request is from here on the runs that started (its next run, its place among the
+    requests that are running, its end)."""
+    with _tx() as con:
+        con.execute("UPDATE intents SET terminal = 1 WHERE request_group = ? "
+                    "AND run_id IS NULL", (request_key,))
 
 
 def mark_terminal(run_id: str, *, owe_ending_at: float | None = None) -> None:
@@ -955,11 +968,18 @@ def finish_pending_admission(request_key: str, outcome: str) -> None:
 # created (`tools_run.submit`, the only writer), and the mark never moves: one process
 # carries such a request to its end, with no turn bound, and Casa is never asked to continue
 # it. Every other request keeps mark 0.
+#
+# A marked request names its owner on its own row: the process that marked it, then the one
+# that last passed the gate for one of its runs (`own`). So a run attached to the request
+# later, by whatever process finds it, has the request's owner from that moment. A request
+# that is not marked names no owner.
 
 def set_request_tree(request_key: str, tree: bool) -> None:
+    pid = os.getpid() if tree else None
+    start = (_start_time(pid) or "") if tree else None
     with _tx() as con:
-        con.execute("UPDATE admissions SET tree = ? WHERE request_key = ?",
-                    (1 if tree else 0, request_key))
+        con.execute("UPDATE admissions SET tree = ?, owner_pid = ?, owner_start = ? "
+                    "WHERE request_key = ?", (1 if tree else 0, pid, start, request_key))
 
 
 def run_in_tree(run_id: str) -> bool:
@@ -1117,12 +1137,15 @@ def take_lease(run_id: str) -> None:
 
 
 def own(run_id: str) -> None:
-    """This process becomes the owner of the run's request: its lease (`take_lease`'s row) is
-    written for every run of that request that has not ended, and none of them counts as
-    without an owner any more (`clear_ownerless`)."""
+    """This process becomes the owner of the run's request: the request names it, its lease
+    (`take_lease`'s row) is written for every run of that request that has not ended, and
+    none of them counts as without an owner any more (`clear_ownerless`)."""
     pid = os.getpid()
     start = _start_time(pid) or ""
     with _tx() as con:
+        con.execute("UPDATE admissions SET owner_pid = ?, owner_start = ? WHERE tree = 1 "
+                    "AND request_key = (SELECT request_group FROM intents WHERE run_id = ?)",
+                    (pid, start, run_id))
         con.execute("INSERT OR REPLACE INTO leases (run_id, pid, start_time, taken_at) "
                     "SELECT o.run_id, ?, ?, ? FROM intents i JOIN intents o "
                     "ON o.request_group = i.request_group WHERE i.run_id = ? "
@@ -1144,15 +1167,22 @@ def lease_written(run_id: str) -> float | None:
 
 
 def owner_alive(run_id: str) -> bool:
-    """True while the process that holds the run's lease is still running (same pid, same
-    start time), however old the lease is."""
+    """True while the process that owns the run is still running (same pid, same start
+    time), however long ago it last made a call. A run of a marked request is owned by the
+    process its request names, whether or not the run has a lease of its own; any other run
+    by the process that holds its lease."""
     con = _connect()
     try:
-        row = con.execute("SELECT pid, start_time FROM leases WHERE run_id = ?",
-                          (run_id,)).fetchone()
+        row = con.execute("SELECT a.owner_pid, a.owner_start FROM intents i JOIN admissions a "
+                          "ON a.request_key = i.request_group WHERE i.run_id = ? "
+                          "AND a.tree = 1", (run_id,)).fetchone()
+        if row is None:
+            row = con.execute("SELECT pid, start_time FROM leases WHERE run_id = ?",
+                              (run_id,)).fetchone()
     finally:
         con.close()
-    return row is not None and bool(row[1]) and _start_time(row[0]) == row[1]
+    return (row is not None and row[0] is not None and bool(row[1])
+            and _start_time(row[0]) == row[1])
 
 
 # -- a marked run whose owner is gone ------------------------------------------------------
@@ -1795,9 +1825,10 @@ def stop_settled(request_key: str) -> bool:
 def ended_requests(since: float, limit: int, now: float | None = None) -> list[tuple[str, str]]:
     """`(request_key, binding_ref)` of the requests asked for at or after *since* that ended on
     their own: every run created (submitted) and every one of them ended, not stopped by the operator (no
-    seal). At most *limit*, those named longest ago first (never named first, then oldest), and
-    each one returned is recorded as named *now*, so more than *limit* of them take turns
-    across passes instead of the oldest crowding the rest out."""
+    seal). A run recorded as never created (`end_unstarted`) counts as ended. At most *limit*,
+    those named longest ago first (never named first, then oldest), and each one returned is
+    recorded as named *now*, so more than *limit* of them take turns across passes instead of
+    the oldest crowding the rest out."""
     now = time.time() if now is None else now
     with _tx() as con:
         rows = con.execute(
@@ -1807,7 +1838,7 @@ def ended_requests(since: float, limit: int, now: float | None = None) -> list[t
             "AND NOT EXISTS (SELECT 1 FROM stops s WHERE s.request_key = a.request_key) "
             "AND EXISTS (SELECT 1 FROM intents i WHERE i.request_group = a.request_key) "
             "AND NOT EXISTS (SELECT 1 FROM intents i WHERE i.request_group = a.request_key "
-            "AND (i.run_id IS NULL OR i.terminal = 0)) "
+            "AND i.terminal = 0) "
             "ORDER BY COALESCE(n.at, 0), a.created_at LIMIT ?", (since, int(limit))).fetchall()
         con.executemany("INSERT INTO ended_named (request_key, at) VALUES (?, ?) "
                         "ON CONFLICT(request_key) DO UPDATE SET at = excluded.at",
