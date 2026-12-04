@@ -213,7 +213,7 @@ def test_start_runs_retry_same_request_id(env):
     con.execute("UPDATE admissions SET claimed_at = claimed_at - 200")
     con.close()
     text = env.ok("continue_run", run_ref=f"request:{key}")
-    assert "Started 1 run(s)" in text
+    assert "Started 1 run: " in text
     ids = [p.body["request_id"] for p in env.app.posts("/v1/runs")]
     assert len(ids) == 2 and ids[0] == ids[1]
     assert len(env.app.runs) == 1
@@ -268,7 +268,7 @@ def test_a_start_url_the_app_refuses_ends_that_run_and_the_rest_starts(env):
     (listed,) = json.loads(env.ok("stop_runs"))["requests"]
     assert listed["state"] == "queued"
     assert text == "\n".join([
-        copy_text.STARTED.format(n=1, ids=run, first=run), "Task (compare): compare it.",
+        copy_text.STARTED_ONE.format(first=run), "Task (compare): compare it.",
         "A correct result: not stated", copy_text.START_REFUSED.format(n=1, task="order")])
     later = time.time() + continuation.STALE_S + 10
     _no_retry(env, later)

@@ -508,8 +508,9 @@ def submit(key: str, client) -> str:
     # the operator's Start continues in a fresh turn whose task holds none of their words:
     # the run it drives is briefed here, as a continuation of a run is
     spec = state.run_binding(first).spec
-    return "\n".join([copy_text.STARTED.format(n=len(started), ids=", ".join(started),
-                                                first=first), *_task_lines(spec), *refused])
+    head = (copy_text.STARTED_ONE.format(first=first) if len(started) == 1 else
+            copy_text.STARTED.format(n=len(started), ids=", ".join(started), first=first))
+    return "\n".join([head, *_task_lines(spec), *refused])
 
 
 def _task_lines(spec: dict) -> list[str]:

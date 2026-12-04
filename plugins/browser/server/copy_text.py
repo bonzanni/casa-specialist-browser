@@ -174,6 +174,8 @@ START_URL_RULE = ("Only an open-web run takes start_url, and only as one https a
 NOT_PRINTABLE = "The task kind must be one line of plain text."
 STARTED = ("Started {n} run(s): {ids}. Drive the first ({first}); the others continue one "
            "by one.")
+#: one run started: there are no others to speak of
+STARTED_ONE = "Started 1 run: {first}. Drive it."
 CONFIRMATION_PENDING = ("The operator has a card asking them to start; their answer "
                         "continues it.")
 #: the card says what waits on the operator's tap, so a line saying it again only repeats it
