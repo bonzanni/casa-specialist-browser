@@ -84,6 +84,15 @@ def test_several_candidates_card_lists_titles_and_none_of_these(env):
     assert _tap(env, card, cards.button_label(long_b)) == copy_text.R_NO_ITEM   # one answer
 
 
+def test_the_answer_line_names_none_of_these_as_pressed(env):
+    run = _login_item(env, titles=("Cloud Co (work)", "Cloud Co (home)"))
+    env.ok("post_question", run_id=run)
+    _tap(env, env.card(), "None of these")
+    first = env.ok("continue_run", run_ref=run).split("\n")[0]
+    assert first == copy_text.LAST_ANSWER.format(ago=" (0 min ago)", answer="None of these",
+                                                 receipt=copy_text.R_NO_ITEM)
+
+
 def test_no_candidate_says_live_view(env):
     run = _login_item(env, verdict={"items": [], "reason": "none"})
     out = env.ok("run_wait", run_id=run, max_wait_s=1)

@@ -163,7 +163,8 @@ def _login_card(q: dict, group: str, base: dict) -> dict:
     if len(options) == 1:
         lines = [copy_text.LOGIN_ONE.format(host=host, title=md(options[0]))]
         buttons = [tap("q_answer", {"choice": {"item": 0}, "label": options[0]}, copy_text.YES),
-                   tap("q_not_now", {"choice": "not_now", "label": ""}, copy_text.NO)]
+                   tap("q_not_now", {"choice": "not_now", "label": "", "pressed": copy_text.NO},
+                       copy_text.NO)]
     else:
         lines = [copy_text.LOGIN_MANY.format(host=host)]
         if any(button_label(o) != " ".join(o.split()) for o in options):
@@ -171,7 +172,8 @@ def _login_card(q: dict, group: str, base: dict) -> dict:
                 options="; ".join(f"{i}\\. {md(o)}" for i, o in enumerate(options, start=1))))
         buttons = [tap("q_answer", {"choice": {"item": i}, "label": o}, button_label(o))
                    for i, o in enumerate(options)]
-        buttons.append(tap("q_not_now", {"choice": "not_now", "label": ""},
+        buttons.append(tap("q_not_now", {"choice": "not_now", "label": "",
+                                          "pressed": copy_text.NONE_OF_THESE},
                            copy_text.NONE_OF_THESE))
     text = "\n".join(lines)
     card = _card(text, [], buttons, "q-" + question_card_id(q))
@@ -193,7 +195,8 @@ def _site_card(q: dict, group: str, base: dict, photo: str | None) -> dict:
     tap = lambda kind, payload, label: _button(label, "apply_tap", state.mint_tap(  # noqa: E731
         kind, dict(base, site=True, **payload), group, TOKEN_TTL_S))
     buttons = [tap("q_answer", {"choice": "confirm", "label": view["host"]}, copy_text.YES),
-               tap("q_not_now", {"choice": "not_now", "label": view["host"]}, copy_text.NO)]
+               tap("q_not_now", {"choice": "not_now", "label": view["host"],
+                                   "pressed": copy_text.NO}, copy_text.NO)]
     card = _card(text, [], buttons, "q-" + question_card_id(q))
     if (not fits_message(text) or not value_fits(card)
             or (photo is not None and display_len(text) > CAPTION_BUDGET)):
@@ -294,7 +297,8 @@ def question_card(run_id: str, q: dict, group: str, *, confirm: bool,
         buttons.append(_button(button_label(option), "apply_tap", state.mint_tap(
             "q_answer", dict(base, choice={"extra": i}, label=option), group, TOKEN_TTL_S)))
     buttons.append(_button(copy_text.NOT_NOW, "apply_tap", state.mint_tap(
-        "q_not_now", dict(base, choice="not_now", label=label), group, TOKEN_TTL_S)))
+        "q_not_now", dict(base, choice="not_now", label=label, pressed=copy_text.NOT_NOW), group,
+        TOKEN_TTL_S)))
     if live_url is not None:
         # a link to Casa Browser's page, which offers this question's live view
         buttons.append({"label": copy_text.LIVE_LABEL, "url": live_url})
