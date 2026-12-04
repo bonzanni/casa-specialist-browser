@@ -216,8 +216,9 @@ STOP_BUDGET_S = 40.0
 
 def _stop_in_app(request_ids: list) -> list[dict]:
     """The app's Stop of one request: every id in ONE call (Casa Browser records them all and
-    cancels every queued sibling in one step, then ends the run that drives)."""
-    client = app_client.compatible_client()
+    cancels every queued sibling in one step, then ends the run that drives). Its client is not
+    turn-bounded: the Stop has its own budget, and a thread it gave up on must not reach Casa."""
+    client = app_client.compatible_client(bounded=False)
     return wire.parse_request_cancel(client.request(
         "POST", "/v1/requests/cancel", {"request_ids": list(request_ids)}), request_ids)
 
