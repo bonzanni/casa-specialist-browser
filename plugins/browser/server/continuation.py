@@ -259,6 +259,8 @@ def cancel_request(key: str, row: state.PendingAdmission) -> str:
         return "not_taken"
     stopped = False
     for answer in answers:
+        if answer["run_id"] is None and state.intent_ended(answer["request_id"]):
+            continue                # the app refused its run for good: nothing was stopped
         if answer["run_id"] is not None:
             state.attach_run(answer["request_id"], answer["run_id"])
         if answer["stopped"]:

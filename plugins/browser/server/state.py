@@ -740,6 +740,23 @@ def attach_run(request_id: str, run_id: str) -> bool:
         return row[0] == run_id
 
 
+def end_intent(request_id: str) -> None:
+    """The app refused to create the intent's run for good: the intent ends with no run."""
+    with _tx() as con:
+        con.execute("UPDATE intents SET terminal = 1 WHERE request_id = ? AND run_id IS NULL",
+                    (request_id,))
+
+
+def intent_ended(request_id: str) -> bool:
+    con = _connect()
+    try:
+        row = con.execute("SELECT terminal FROM intents WHERE request_id = ?",
+                          (request_id,)).fetchone()
+    finally:
+        con.close()
+    return bool(row and row[0])
+
+
 def put_run(request_id: str, run_id: str, binding_ref: str, requester_id: str,
             requester_kind: str, request_group: str, position: int, spec: dict) -> bool:
     put_intent(request_id, binding_ref, requester_id, requester_kind, request_group,
@@ -1804,9 +1821,10 @@ def ended_requests(since: float, limit: int, now: float | None = None) -> list[t
             "LEFT JOIN ended_named n ON n.request_key = a.request_key "
             "WHERE a.status = 'submitted' AND a.created_at >= ? "
             "AND NOT EXISTS (SELECT 1 FROM stops s WHERE s.request_key = a.request_key) "
-            "AND EXISTS (SELECT 1 FROM intents i WHERE i.request_group = a.request_key) "
+            "AND EXISTS (SELECT 1 FROM intents i WHERE i.request_group = a.request_key "
+            "AND i.run_id IS NOT NULL) "
             "AND NOT EXISTS (SELECT 1 FROM intents i WHERE i.request_group = a.request_key "
-            "AND (i.run_id IS NULL OR i.terminal = 0)) "
+            "AND i.terminal = 0) "
             "ORDER BY COALESCE(n.at, 0), a.created_at LIMIT ?", (since, int(limit))).fetchall()
         con.executemany("INSERT INTO ended_named (request_key, at) VALUES (?, ?) "
                         "ON CONFLICT(request_key) DO UPDATE SET at = excluded.at",

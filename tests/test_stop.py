@@ -680,3 +680,25 @@ def test_a_stop_that_gave_up_never_asks_casa_for_a_continuation(env, monkeypatch
     assert not any(t.is_alive() for t in left)
     assert env.casa.calls[asked:] == []
     assert _stop_posts(env) == 1
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_a_stop_after_the_run_completed_keeps_its_ending(env, stop):
+    """A request of one refused run and one real run that completed: a Stop pressed before
+    the next pass stopped nothing, so it keeps no seal, and the pass tells the run's ending and
+    names the request ended exactly as without the Stop."""
+    env.ok("start_runs", runs=[
+        {"mode": "open_web", "sites": [], "task_kind": "order", "task_text": "Order it.",
+         "result_expectation": "", "start_url": "https://shop.example.com:44e3/basket"},
+        {"mode": "open_web", "sites": [], "task_kind": "read", "task_text": "Read it.",
+         "result_expectation": ""}])
+    (run,) = env.app.runs
+    key = _key(run)
+    env.app.set_state(run, "completed")
+    _drop_leases()
+    if stop:
+        assert _stop(env, key)["outcome"] == "ended"
+        assert not state.request_stopped(key)
+    out = continuation.sweep_answer(time.time())
+    assert [r["run_ref"] for r in out["runs"]] == [run]
+    assert [e["ref"] for e in out.get("ended", [])] == [f"request:{key}"]

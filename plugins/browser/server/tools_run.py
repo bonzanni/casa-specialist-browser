@@ -471,11 +471,14 @@ def submit(key: str, client) -> str:
     for i, body in enumerate(bodies):
         state.put_intent(body["request_id"], row.binding_ref, row.requester_id,
                          row.requester_kind, key, i, body)
-    started = []
-    for body in bodies:
+    started, refused = [], []
+    for i, body in enumerate(bodies):
         existing = state.intent(body["request_id"])
         if existing is not None and existing.run_id is not None:
             started.append(existing.run_id)
+            continue
+        if state.intent_ended(body["request_id"]):
+            refused.append(_refused(i, body))
             continue
         if state.request_stopped(key):
             # nothing more is created for a request the operator stopped (a POST that
@@ -483,13 +486,18 @@ def submit(key: str, client) -> str:
             raise Refused(copy_text.say("STOPPED"))
         try:
             run_id = _post_run(client, body)
-        except AppError:
+        except AppError as err:
+            if err.code == "unsupported":
+                refused.append(_refused(i, body))
+                continue
             # not all of it started: the request stays unmarked and is carried on by its own
             # turns, whichever kind of session this is
-            return copy_text.say("SUBMIT_PARTIAL").format(done=len(started),
-                                                          total=len(bodies))
+            return "\n".join([copy_text.say("SUBMIT_PARTIAL").format(
+                done=len(started), total=len(bodies) - len(refused)), *refused])
         started.append(run_id)
     state.finish_pending_admission(key, "submitted")
+    if not started:
+        return "\n".join(refused)
     # the request is carried to its end the way it starts here: marked once, never moved
     state.set_request_tree(key, session.in_tree())
     first = next((r for r in started if not state.is_terminal(r)), started[0])
@@ -499,9 +507,9 @@ def submit(key: str, client) -> str:
     _cursor.setdefault(first, 0)
     # the operator's Start continues in a fresh turn whose task holds none of their words:
     # the run it drives is briefed here, as a continuation of a run is
-    spec = next(b for b, r in zip(bodies, started) if r == first)
+    spec = state.run_binding(first).spec
     return "\n".join([copy_text.STARTED.format(n=len(started), ids=", ".join(started),
-                                                first=first), *_task_lines(spec)])
+                                                first=first), *_task_lines(spec), *refused])
 
 
 def _task_lines(spec: dict) -> list[str]:
@@ -511,10 +519,21 @@ def _task_lines(spec: dict) -> list[str]:
 
 
 def _post_run(client, body: dict) -> str:
-    run_id, _state = wire.parse_run_created(client.request("POST", "/v1/runs", body))
+    """Create the intent's run. One the app refuses for good (`unsupported`) ends the intent."""
+    try:
+        reply = client.request("POST", "/v1/runs", body)
+    except AppError as err:
+        if err.code == "unsupported":
+            state.end_intent(body["request_id"])
+        raise
+    run_id, _state = wire.parse_run_created(reply)
     if not state.attach_run(body["request_id"], run_id):
         raise AppError("bad_response")
     return run_id
+
+
+def _refused(position: int, spec: dict) -> str:
+    return copy_text.START_REFUSED.format(n=position + 1, task=spec["task_kind"])
 
 
 RUN_ITEM = obj(["mode", "sites", "task_kind", "task_text", "result_expectation"],
@@ -616,8 +635,15 @@ def _continue_intent(request_id: str, client_factory) -> str:
         raise Refused(copy_text.NOT_YOUR_RUN)
     if intent.run_id is not None:
         return _continue_run_id(intent.run_id, client_factory)
+    if state.intent_ended(request_id):
+        return _refused(intent.position, intent.spec)
     client = client_factory()
-    run_id = _post_run(client, intent.spec)
+    try:
+        run_id = _post_run(client, intent.spec)
+    except AppError as err:
+        if err.code != "unsupported":
+            raise
+        return _refused(intent.position, intent.spec)
     return _continue_run_id(run_id, lambda: client)
 
 
@@ -1970,7 +1996,8 @@ def _listing() -> dict:
         live, starting = [], False
         for request_id in row.request_ids:
             intent = state.intent(request_id)
-            if intent is None or intent.run_id is None:
+            if intent is None or (intent.run_id is None
+                                  and not state.intent_ended(request_id)):
                 starting = True
             elif intent.run_id in active:
                 live.append(active[intent.run_id]["state"])

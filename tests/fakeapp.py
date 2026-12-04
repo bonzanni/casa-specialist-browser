@@ -58,6 +58,7 @@ import threading
 import time
 import zipfile
 from typing import Any
+from urllib.parse import urlsplit
 
 import rfc8785
 from aiohttp import web
@@ -72,6 +73,21 @@ NOT_PRINTABLE = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 DIGEST_HEX = re.compile(r"^[0-9a-f]{64}$")
 RUNSPEC_MEMBERS = {"request_id", "requester_id", "mode", "task_text", "task_kind", "sites",
                    "result_expectation", "admission"}
+START_URL = re.compile(r"https://[^\s/?#]+[^\s]*")
+
+
+def start_url_ok(value: Any) -> bool:
+    """Casa Browser's `protocol.start_url_ok`: an absolute https address with a host and no
+    malformed port, at most 2,048 UTF-8 bytes, printable, no whitespace."""
+    if (not isinstance(value, str) or len(value.encode("utf-8")) > 2048
+            or not value.isprintable() or START_URL.fullmatch(value) is None):
+        return False
+    try:
+        parts = urlsplit(value)
+        parts.port
+        return bool(parts.hostname)
+    except ValueError:
+        return False
 
 
 @dataclasses.dataclass
@@ -353,6 +369,10 @@ class FakeApp:
             return _err("unsupported", 400)
         if "start_url" in spec and spec["mode"] != "open_web":     # the app's rule
             return _err("bad_request", 400)
+        if "start_url" in spec and not start_url_ok(spec["start_url"]):
+            return _err("unsupported", 400)
+        if not isinstance(spec["task_text"], str) or not spec["task_text"].strip():
+            return _err("unsupported", 400)            # the app's `_str(allow_empty=False)`
         adm = spec["admission"]
         if (not isinstance(adm, dict) or adm.get("origin_kind") != "operator_telegram"
                 or not adm.get("origin_ref")):

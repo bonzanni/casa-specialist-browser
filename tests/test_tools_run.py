@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+import continuation
 import copy_text
 import state
 from conftest import SERVER, admitted_run
@@ -239,6 +240,98 @@ def test_partial_submission(env):
     after = env.app.posts("/v1/runs")[before:]
     assert [p.body["request_id"] for p in after] == [second]
     assert state.intent(second).run_id is not None
+
+
+#: a start address with a mistyped port, which Casa Browser refuses for good (`unsupported`)
+BAD_PORT = "https://shop.example.com:44e3/basket"
+
+
+def _open_web(kind: str, **extra) -> dict:
+    return {"mode": "open_web", "sites": [], "task_kind": kind, "task_text": f"{kind} it.",
+            "result_expectation": "", **extra}
+
+
+def _no_retry(env, later: float) -> dict:
+    out = continuation.sweep_answer(later)
+    assert not [r for r in out["runs"] if r["run_ref"].startswith("intent:")]
+    return out
+
+
+def test_a_start_url_the_app_refuses_ends_that_run_and_the_rest_starts(env):
+    """The app refuses the first run's start_url for good: that run is ended and the caller
+    told why; the batch's other run starts, the Stop listing does not keep the request as
+    starting, no pass asks for the same address again, and the request ends with its run."""
+    text = env.ok("start_runs", runs=[_open_web("order", start_url=BAD_PORT),
+                                      _open_web("compare")])
+    assert len(env.app.runs) == 1
+    (run,) = env.app.runs
+    (listed,) = json.loads(env.ok("stop_runs"))["requests"]
+    assert listed["state"] == "queued"
+    assert text == "\n".join([
+        copy_text.STARTED.format(n=1, ids=run, first=run), "Task (compare): compare it.",
+        "A correct result: not stated", copy_text.START_REFUSED.format(n=1, task="order")])
+    later = time.time() + continuation.STALE_S + 10
+    _no_retry(env, later)
+    env.app.set_state(run, "completed")
+    con = state._connect()
+    con.execute("DELETE FROM leases")
+    con.close()
+    _no_retry(env, later)
+    key = state.run_binding(run).request_group
+    assert [e["ref"] for e in _no_retry(env, later).get("ended", [])] == [f"request:{key}"]
+    assert [p.body.get("start_url") for p in env.app.posts("/v1/runs")] == [BAD_PORT, None]
+
+
+def test_a_request_whose_every_run_was_refused_is_not_a_candidate_ending(env):
+    """Nothing of it ever ran, so it is not among the requests a pass may name as ended (it
+    would take one of the pass's places each time and never qualify)."""
+    env.ok("start_runs", runs=[_open_web("order", start_url=BAD_PORT)])
+    assert len(env.app.runs) == 0
+    assert state.ended_requests(0, 50) == []
+
+
+def test_a_refused_start_url_posted_by_a_later_turn_ends_that_run(env):
+    """The first POST of the run fails in transport; the turn that posts it again is refused
+    for good: that run is ended, the caller told why, and no pass asks for it again."""
+    env.app.fail_creates = {1}
+    env.ok("start_runs", runs=[_open_web("order", start_url=BAD_PORT)])
+    (row,) = state.all_intents()
+    out, is_error = env.call("continue_run", run_ref=f"intent:{row.binding.request_id}")
+    assert json.loads(env.ok("stop_runs"))["requests"] == []
+    _no_retry(env, time.time() + continuation.STALE_S + 10)
+    assert len(env.app.posts("/v1/runs")) == 2
+    assert not is_error and out.startswith(copy_text.START_REFUSED.format(n=1, task="order"))
+
+
+def test_a_partial_start_does_not_count_a_refused_run_among_those_still_to_start(env):
+    """Of three runs one starts, one is refused for good and one fails in transport: the
+    result says one of two started, and the refusal."""
+    env.app.fail_creates = {3}
+    text = env.ok("start_runs", runs=[_open_web("compare"),
+                                      _open_web("order", start_url=BAD_PORT),
+                                      _open_web("book")])
+    assert text == "\n".join([copy_text.SUBMIT_PARTIAL.format(done=1, total=2),
+                              copy_text.START_REFUSED.format(n=2, task="order")])
+
+
+def test_a_refused_run_with_no_start_url_is_not_told_to_check_one(env):
+    """The app also refuses a whitespace-only task text: the sentence asks for no start_url."""
+    text = env.ok("start_runs", runs=[_open_web("read", task_text="   ")])
+    assert "check its start_url" not in text
+    assert text == copy_text.START_REFUSED.format(n=1, task="read")
+
+
+def test_a_queued_continuation_of_a_refused_run_posts_nothing_again(env):
+    """A continuation of the refused run that was queued before the refusal is told the
+    refusal again; the address is not sent to the app a second time."""
+    env.app.fail_creates = {1}
+    env.ok("start_runs", runs=[_open_web("order", start_url=BAD_PORT)])
+    (row,) = state.all_intents()
+    env.call("continue_run", run_ref=f"intent:{row.binding.request_id}")
+    assert len(env.app.posts("/v1/runs")) == 2
+    out = env.ok("continue_run", run_ref=f"intent:{row.binding.request_id}")
+    assert len(env.app.posts("/v1/runs")) == 2
+    assert out.startswith(copy_text.START_REFUSED.format(n=1, task="order"))
 
 
 # -- continue_run ----------------------------------------------------------------------
