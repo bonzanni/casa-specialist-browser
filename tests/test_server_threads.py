@@ -80,7 +80,12 @@ class Server:
         return message
 
     def answer(self, rid, timeout: float = 5.0) -> dict:
-        """The response to request `rid`; what is written before it stays in `seen`."""
+        """The response to request `rid`, also when it was read while another call's was
+        awaited (two calls may answer in either order); what is written before it stays in
+        `seen`."""
+        for message in self.seen:
+            if message.get("id") == rid:
+                return message
         deadline = time.monotonic() + timeout
         while True:
             message = self.next(max(deadline - time.monotonic(), 0.01))

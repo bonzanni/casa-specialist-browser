@@ -1,21 +1,21 @@
 {
   "api_version": "casa.specialist-component/v1",
   "component_id": "casa/browser",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "default_persona": {
-    "ref": "casa/fido@0.2.1",
-    "checksum": "sha256:ad3bbcc7de04f76931688c7cad957b97166ef0eb76ea1debe4031c3b29be22ad"
+    "ref": "casa/fido@0.2.2",
+    "checksum": "sha256:96d51c7685ae651776193dfa1db7eb76156f60363dd2efd3feb352d481e79f87"
   },
   "dependencies": [
     {
       "kind": "persona",
-      "identifier": "casa/fido@0.2.1",
-      "digest": "sha256:ad3bbcc7de04f76931688c7cad957b97166ef0eb76ea1debe4031c3b29be22ad"
+      "identifier": "casa/fido@0.2.2",
+      "digest": "sha256:96d51c7685ae651776193dfa1db7eb76156f60363dd2efd3feb352d481e79f87"
     },
     {
       "kind": "plugin/implementation",
       "identifier": "browser",
-      "digest": "sha256:93cc6c0a50f2a329587d6b62cb1f852976fac1b7b633e4e03bff6a5d1977b89a",
+      "digest": "sha256:d6bdd3515ce7f694c73ab131f1898778029adc161ceee04bc9e0b0bc489bc583",
       "source": {
         "type": "bundled",
         "path": "plugins/browser"
