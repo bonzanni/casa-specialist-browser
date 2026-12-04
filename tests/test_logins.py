@@ -54,6 +54,15 @@ def test_prelude_relays_an_app_judgement_by_code_and_says_the_outcome(env):
     assert len(env.casa.judgements()) == 1                   # relayed once
 
 
+def test_run_cancel_does_not_ask_to_post_the_login_question_of_the_run_it_ended(env):
+    run = _login_item(env)
+    out = env.ok("run_cancel", run_id=run)
+    assert len(env.casa.judgements()) == 1
+    assert env.app.runs[run]["state"] == "cancelled"
+    assert out.startswith(copy_text.CANCELLED)
+    assert copy_text.LOGIN_ASKED.format(run_id=run) not in out
+
+
 def test_one_candidate_card_is_yes_no_with_the_host_and_title(env):
     run = _login_item(env, titles=("Cloud Co *personal*",))
     out = json.loads(env.ok("post_question", run_id=run))
@@ -82,6 +91,26 @@ def test_several_candidates_card_lists_titles_and_none_of_these(env):
     assert _tap(env, card, "None of these") == copy_text.R_NO_ITEM
     assert env.app.answers[-1]["choice"] == "not_now"
     assert _tap(env, card, cards.button_label(long_b)) == copy_text.R_NO_ITEM   # one answer
+
+
+def test_the_answer_line_names_none_of_these_as_pressed(env):
+    run = _login_item(env, titles=("Cloud Co (work)", "Cloud Co (home)"))
+    env.ok("post_question", run_id=run)
+    _tap(env, env.card(), "None of these")
+    first = env.ok("continue_run", run_ref=run).split("\n")[0]
+    assert first == copy_text.LAST_ANSWER.format(ago=" (0 min ago)", answer="None of these",
+                                                 receipt=copy_text.R_NO_ITEM)
+
+
+def test_the_answer_line_keeps_a_backslash_in_the_chosen_login(env):
+    run = _login_item(env, titles=("CORP\\alice", "CORPalice"))
+    env.ok("post_question", run_id=run)
+    assert _tap(env, env.card(), "CORP\\alice") == copy_text.R_LINKED.format(
+        label=cards.md("CORP\\alice"))
+    first = env.ok("continue_run", run_ref=run).split("\n")[0]
+    assert first == copy_text.LAST_ANSWER.format(
+        ago=" (0 min ago)", answer="CORP\\alice",
+        receipt=copy_text.R_LINKED.format(label="CORP\\alice"))
 
 
 def test_no_candidate_says_live_view(env):

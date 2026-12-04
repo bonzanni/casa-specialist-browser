@@ -191,6 +191,9 @@ ADMISSION_ENDED = "That request already ended ({status})."
 ADMISSION_BUSY = "That request is already being started; check again shortly."
 SUBMIT_PARTIAL = ("Started {done} of {total} run(s); the rest are recorded and continue "
                   "later.")
+START_REFUSED = ("Casa Browser refused run {n} ({task}) as given, so it did not start: correct "
+                 "what was given for it (its start_url, when it has one) and start that run "
+                 "again with start_runs.")
 ALREADY_FINISHED = "That run has already ended ({state})."
 #: an ending nothing told yet / one already told
 ENDED_TELL = ("Nothing was driving it when it ended, so whoever asked has not heard: tell them "

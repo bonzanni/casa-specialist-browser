@@ -199,9 +199,9 @@ def _record_seal_at_first_call(env, monkeypatch, key):
     seen = []
     real = continuation.app_client.compatible_client
 
-    def spy():
+    def spy(**kw):
         seen.append(state.request_stopped(key))
-        return real()
+        return real(**kw)
     monkeypatch.setattr(continuation.app_client, "compatible_client", spy)
     return seen
 
@@ -636,3 +636,69 @@ def test_a_stop_the_app_answers_too_slowly_is_not_taken_with_its_refs(env, monke
     assert out["outcome"] == "not_taken"
     assert f"request:{key}" in out["refs"] and all(r in out["refs"] for r in runs)
     assert state.request_stopped(key) and not state.stop_settled(key)
+
+
+def test_a_stop_after_the_turn_bound_goes_through_and_asks_casa_for_nothing(env, monkeypatch):
+    """The Stop has its own time budget: the turn bound does not refuse it."""
+    (run,) = admitted_run(env)
+    env.app.set_state(run, "running")
+    (driven,) = admitted_run(env)
+    monkeypatch.setattr(continuation, "_driven", driven)
+    monkeypatch.setattr(continuation, "clock",
+                        lambda: continuation._STARTED + continuation.TURN_BOUND_S + 1)
+    asked = len(env.casa.calls)
+    assert _stop(env, _key(run))["outcome"] == "stopped"
+    assert env.casa.calls[asked:] == []
+    assert _stop_posts(env) == 1
+
+
+def test_a_stop_that_gave_up_never_asks_casa_for_a_continuation(env, monkeypatch):
+    """A Stop whose hello outlives its budget returns `not_taken`; its thread, answered
+    later past the turn bound, sends its cancel to the app and nothing to Casa."""
+    import threading
+    (run,) = admitted_run(env)
+    env.app.set_state(run, "running")
+    (driven,) = admitted_run(env)
+    monkeypatch.setattr(continuation, "_driven", driven)
+    monkeypatch.setattr(continuation, "STOP_BUDGET_S", 0.3)
+    gate = threading.Event()
+
+    def slow_hello(call):
+        if call.path == "/v1/hello":
+            gate.wait(5)
+    env.app.on_request = slow_hello
+    before = set(threading.enumerate())
+    asked = len(env.casa.calls)
+    assert _stop(env, _key(run))["outcome"] == "not_taken"
+    left = [t for t in threading.enumerate() if t not in before]
+    assert left
+    monkeypatch.setattr(continuation, "clock",
+                        lambda: continuation._STARTED + continuation.TURN_BOUND_S + 1)
+    gate.set()
+    for t in left:
+        t.join(5)
+    assert not any(t.is_alive() for t in left)
+    assert env.casa.calls[asked:] == []
+    assert _stop_posts(env) == 1
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_a_stop_after_the_run_completed_keeps_its_ending(env, stop):
+    """A request of one refused run and one real run that completed: a Stop pressed before
+    the next pass stopped nothing, so it keeps no seal, and the pass tells the run's ending and
+    names the request ended exactly as without the Stop."""
+    env.ok("start_runs", runs=[
+        {"mode": "open_web", "sites": [], "task_kind": "order", "task_text": "Order it.",
+         "result_expectation": "", "start_url": "https://shop.example.com:44e3/basket"},
+        {"mode": "open_web", "sites": [], "task_kind": "read", "task_text": "Read it.",
+         "result_expectation": ""}])
+    (run,) = env.app.runs
+    key = _key(run)
+    env.app.set_state(run, "completed")
+    _drop_leases()
+    if stop:
+        assert _stop(env, key)["outcome"] == "ended"
+        assert not state.request_stopped(key)
+    out = continuation.sweep_answer(time.time())
+    assert [r["run_ref"] for r in out["runs"]] == [run]
+    assert [e["ref"] for e in out.get("ended", [])] == [f"request:{key}"]

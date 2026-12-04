@@ -94,6 +94,12 @@ def note(sentence: str) -> None:
         _CALL.notes.append(sentence)
 
 
+def drop_note(sentence: str) -> None:
+    """Take a sentence back off the result of the tool call now running."""
+    if sentence in _CALL.notes:
+        _CALL.notes.remove(sentence)
+
+
 def attach_image(b64: str) -> None:
     """Return this picture beside the text of the tool call now running."""
     _CALL.image = b64
