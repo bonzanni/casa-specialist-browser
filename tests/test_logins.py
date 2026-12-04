@@ -54,6 +54,15 @@ def test_prelude_relays_an_app_judgement_by_code_and_says_the_outcome(env):
     assert len(env.casa.judgements()) == 1                   # relayed once
 
 
+def test_run_cancel_does_not_ask_to_post_the_login_question_of_the_run_it_ended(env):
+    run = _login_item(env)
+    out = env.ok("run_cancel", run_id=run)
+    assert len(env.casa.judgements()) == 1
+    assert env.app.runs[run]["state"] == "cancelled"
+    assert out.startswith(copy_text.CANCELLED)
+    assert copy_text.LOGIN_ASKED.format(run_id=run) not in out
+
+
 def test_one_candidate_card_is_yes_no_with_the_host_and_title(env):
     run = _login_item(env, titles=("Cloud Co *personal*",))
     out = json.loads(env.ok("post_question", run_id=run))

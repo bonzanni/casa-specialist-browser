@@ -1782,7 +1782,9 @@ def run_records(args: dict) -> str:
 def _end_run(args: dict, path: str, body: dict) -> tuple[state.RunBinding, str]:
     run_id = args["run_id"]
     binding, client = _prelude(run_id, operators=path == "cancel")
-    return binding, close_run(client, binding, run_id, path, body)
+    after = close_run(client, binding, run_id, path, body)
+    tooling.drop_note(copy_text.say("LOGIN_ASKED").format(run_id=run_id))   # no run to ask for
+    return binding, after
 
 
 def close_run(client, binding: state.RunBinding, run_id: str, path: str, body: dict) -> str:
