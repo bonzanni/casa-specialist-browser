@@ -12,11 +12,16 @@ Every other session reads the newest answer where it always did, in
 """
 from __future__ import annotations
 
+import re
+import string
 import time
 
 import copy_text
 import state
 import tooling
+
+#: a character `cards.md` escaped, with the backslash it put before it
+_ESCAPED = re.compile(r"\\([" + re.escape(string.punctuation) + "])")
 
 
 def line(answer: state.SettledAnswer) -> str:
@@ -28,7 +33,7 @@ def line(answer: state.SettledAnswer) -> str:
     ago = (f" ({int((time.time() - answer.settled_at) // 60)} min ago)"
            if answer.settled_at is not None else "")
     return copy_text.LAST_ANSWER.format(ago=ago, answer=" ".join(said.split()),
-                                        receipt=answer.receipt.replace("\\", ""))
+                                        receipt=_ESCAPED.sub(r"\1", answer.receipt))
 
 
 def head(run_id: str) -> list[str]:

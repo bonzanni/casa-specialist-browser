@@ -93,6 +93,17 @@ def test_the_answer_line_names_none_of_these_as_pressed(env):
                                                  receipt=copy_text.R_NO_ITEM)
 
 
+def test_the_answer_line_keeps_a_backslash_in_the_chosen_login(env):
+    run = _login_item(env, titles=("CORP\\alice", "CORPalice"))
+    env.ok("post_question", run_id=run)
+    assert _tap(env, env.card(), "CORP\\alice") == copy_text.R_LINKED.format(
+        label=cards.md("CORP\\alice"))
+    first = env.ok("continue_run", run_ref=run).split("\n")[0]
+    assert first == copy_text.LAST_ANSWER.format(
+        ago=" (0 min ago)", answer="CORP\\alice",
+        receipt=copy_text.R_LINKED.format(label="CORP\\alice"))
+
+
 def test_no_candidate_says_live_view(env):
     run = _login_item(env, verdict={"items": [], "reason": "none"})
     out = env.ok("run_wait", run_id=run, max_wait_s=1)
