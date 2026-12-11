@@ -23,8 +23,9 @@ installs, and says plainly that the app is not answering.
 
 ## Requirements
 
-- **Casa 0.376.0 or later.** Not backward compatible: a Casa older than 0.360.0 refuses this
-  component at install, and one older than 0.376.0 refuses its longer cards. Its role declares
+- **Casa 0.395.0 or later.** Not backward compatible: a Casa older than 0.360.0 refuses this
+  component at install, one older than 0.376.0 refuses its longer cards, and one older than
+  0.395.0 refuses the `office` kind. Its role declares
   `session.long_runs: true` (which replaces `session.desk_context`, refused since Casa 0.360.0)
   and an `own_chat` block, so Fido talks to the operator from his own Telegram bot rather than
   through the assistant; the block's two texts become that bot's short description and
@@ -36,13 +37,21 @@ installs, and says plainly that the app is not answering.
   doctrine names for computing a paste (x86_64 only; elsewhere Casa answers that it is
   unavailable). Question cards and plan pages are sized by the limits Casa 0.376.0 applies to a
   Telegram rich message (up to 12,000 characters a message); an older Casa refuses a card
-  or plan page longer than one 4,096-character Telegram message.
-- **Casa 0.391.0 or newer for waiting in place**; on an older Casa the specialist works as in
-  0.1.36.
+  or plan page longer than one 4,096-character Telegram message. A task waits in place from
+  Casa 0.391.0. A downloaded file reaches you as it is when Casa takes its kind: a PDF, a
+  picture (PNG or JPEG, up to 10 MB), plain text (up to 5 MB), a Word, Excel or PowerPoint file
+  (`.docx`, `.xlsx`, `.pptx`, from Casa 0.395.0) or a zip. It arrives under the name Casa
+  Browser stored for it, with the kind's extension added when the name lacks one and shortened
+  to Casa's 255-byte file-name limit when very long. Anything
+  else up to 20 MB is zipped first. A file over 20 MB is not sent in the chat: Fido says it is
+  too large to send in Telegram and offers another route.
 - **Casa Browser** (optional, separate app) speaking protocol version 1. A mismatch is reported
   as "Casa Browser needs updating" or "Fido needs updating" before any browsing. Reading a
   page's rows, plain reads of public pages, the line on a question that follows a lapsed Yes,
-  and a tick sent to the check with `ask_first` need Casa Browser 0.1.12 or later.
+  and a tick sent to the check with `ask_first` need Casa Browser 0.1.12 or later. With Casa
+  Browser 0.1.24 or later, a Word, Excel or PowerPoint file that a site serves with no type or
+  a generic one is stored with its `.docx`, `.xlsx` or `.pptx` extension and arrives as that
+  kind; an older Casa Browser stores it as `.zip` and it arrives as a zip.
 
 ## Install
 
