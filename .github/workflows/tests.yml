@@ -3,8 +3,9 @@
 # The pin is a commit on Casa's main (only published commits). It must contain
 # the Casa release this component needs: test_casa_has_the_release_this_component_needs
 # checks that its plugin manifest takes callsCasa and a driver sweep, that its role
-# schema has session.long_runs and own_chat, and that its persona manifest accepts
-# avatar.jpg, and fails loudly until it does.
+# schema has session.long_runs and own_chat, that its persona manifest accepts
+# avatar.jpg, and that its media policy has the office kind, and fails loudly until
+# it does.
 name: tests
 
 on:

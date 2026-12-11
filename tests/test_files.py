@@ -2,9 +2,11 @@
 Casa, re-delivery under the same key, the handoff folder, and beats."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import time
+import zipfile
 
 import pytest
 
@@ -44,8 +46,9 @@ def test_caps_match_casa(casa):
 import media_policies
 print(json.dumps({k: [media_policies.MEDIA_POLICIES[k].size_cap,
                       sorted(media_policies.MEDIA_POLICIES[k].extensions)]
-                  for k in ("document", "photo", "zip", "text")}))
+                  for k in ("document", "photo", "zip", "text", "office")}))
 """)
+    assert set(got) == set(files.CAPS) == set(files.EXTENSIONS)
     for kind, (cap, exts) in got.items():
         assert files.CAPS[kind] == cap
         assert sorted(files.EXTENSIONS[kind]) == exts
@@ -353,3 +356,113 @@ for k, v in samples.items():
 print(json.dumps(out))
 """)
     assert ours == got
+
+
+# -- Word, Excel and PowerPoint ----------------------------------------------------
+
+
+def _zip(*members, stored=False, comment=b""):
+    buf = io.BytesIO()
+    method = zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED
+    with zipfile.ZipFile(buf, "w", method) as zf:
+        for name, data in members:
+            zf.writestr(name, data)
+        zf.comment = comment
+    return buf.getvalue()
+
+
+CT = ("[Content_Types].xml", b'<?xml version="1.0"?><Types/>')
+OFFICE = _zip(CT, ("word/document.xml", b"<document/>"))
+PLAIN_ZIP = _zip(("readme.txt", b"hello"), ("data.csv", b"a,b\n"))
+#: the content-types item last, after a member far larger than any head, and a zip comment
+#: after the directory: the item's name is in neither the first nor the last 64 KiB
+OFFICE_CT_LAST = _zip(("xl/workbook.xml", bytes(range(256)) * 1200), CT, stored=True,
+                      comment=b"c" * 65535)
+
+
+@pytest.mark.parametrize("name", ["letter.docx", "statement.xlsx", "deck.pptx",
+                                  "Report.XLSX"])
+def test_office_file_goes_as_itself(name):
+    assert tuple(files.kind_for(name, "", OFFICE)) == ("office", name)
+
+
+def test_office_check_reads_the_whole_file():
+    assert b"[Content_Types].xml" not in OFFICE_CT_LAST[:64 * 1024]
+    assert b"[Content_Types].xml" not in OFFICE_CT_LAST[-64 * 1024:]
+    assert tuple(files.kind_for("statement.xlsx", "", OFFICE_CT_LAST)) == (
+        "office", "statement.xlsx")
+
+
+@pytest.mark.parametrize("name, data, expected", [
+    ("statement.xlsx", PLAIN_ZIP, ("zip", "statement.xlsx.zip")),   # a plain zip, as before
+    ("archive.zip", PLAIN_ZIP, ("zip", "archive.zip")),
+    ("archive.zip", OFFICE, ("zip", "archive.zip")),               # the name settles it
+    ("statement.docm", OFFICE, ("zip", "statement.docm.zip")),     # not one of the three
+    ("statement.zip", OFFICE, ("zip", "statement.zip")),           # the controller's undeclared name
+])
+def test_other_zips_stay_zips(name, data, expected):
+    assert tuple(files.kind_for(name, "", data)) == expected
+
+
+@pytest.mark.parametrize("data", [b"PK\x03\x04" + b"[Content_Types].xml"[:20],
+                                  b"PK\x05\x06" + b"[Content_Types].xml" + b"\x00" * 20])
+def test_office_needs_casas_zip_header(data):
+    """Below the local-header floor, or an empty-archive record holding the name: not office."""
+    got = files.kind_for("a.docx", "", data)
+    assert got is None or got.kind != "office"
+
+
+def test_office_unchanged_kinds_for_other_content():
+    for name, data, kind in (("a.xlsx", b"%PDF-1.4", "document"),
+                             ("a.xlsx", b"\x89PNG\r\n\x1a\nxx", "photo"),
+                             ("a.xlsx", b"plain [Content_Types].xml text\n", "text")):
+        assert files.kind_for(name, "", data).kind == kind
+
+
+def test_office_file_delivered_under_its_name(env):
+    """Delivered whole-file checked: the content-types item lies past the first 64 KiB and
+    before the last."""
+    assert b"[Content_Types].xml" not in OFFICE_CT_LAST[:64 * 1024]
+    assert b"[Content_Types].xml" not in OFFICE_CT_LAST[-64 * 1024:]
+    (run,) = admitted_run(env)
+    fid = _file(env, run, OFFICE_CT_LAST, "statement.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    out = json.loads(env.ok("deliver_file", run_id=run, file_id=fid, caption="March"))
+    dep = env.casa.deposits[-1]
+    assert out["file"] == dep["reference"]
+    assert (dep["kind"], dep["filename"]) == ("office", "statement.xlsx")
+    assert dep["value"].endswith(".xlsx") and open(dep["value"], "rb").read() == OFFICE_CT_LAST
+
+
+def test_office_file_over_the_cap_is_too_large(env):
+    """Over 20 MB an office file is refused like any other kind over the cap: too large for
+    Telegram, before its bytes are read."""
+    (run,) = admitted_run(env)
+    big = _zip(CT, ("ppt/media/x.bin", b"\x00" * (21 * MB)), stored=True)
+    fid = _file(env, run, big, "deck.pptx", "application/zip")
+    env.app.calls.clear()
+    out = json.loads(env.ok("deliver_file", run_id=run, file_id=fid, caption=""))
+    assert out["file"] is None and "too large to send in Telegram" in out["note"]
+    assert not [c for c in env.app.calls if c.path.startswith("/v1/files/")]
+
+
+def test_office_detection_matches_casa(casa):
+    # small enough to pass to Casa on a command line
+    last = _zip(("xl/workbook.xml", bytes(range(256)) * 40), CT, stored=True)
+    samples = {"office": OFFICE, "last": last, "plain": PLAIN_ZIP,
+               "short": b"PK\x03\x04" + b"[Content_Types].xml"[:20],
+               "eocd": b"PK\x05\x06" + b"[Content_Types].xml" + b"\x00" * 20,
+               "pdf": b"%PDF-1.4 [Content_Types].xml"}
+    # Casa's 30-byte local-header floor, with the item name inside: 29 is refused, 30 taken
+    head = b"PK\x03\x04" + b"[Content_Types].xml"
+    samples["29"] = head + b"\x00" * (29 - len(head))
+    samples["30"] = head + b"\x00" * (30 - len(head))
+    assert (len(samples["29"]), len(samples["30"])) == (29, 30)
+    ours = {k: files._is_office(v) for k, v in samples.items()}
+    got = casa_eval(casa, f"""
+import media_policies
+samples = {{k: bytes.fromhex(v) for k, v in {json.dumps({k: v.hex() for k, v in samples.items()})}.items()}}
+print(json.dumps({{k: media_policies.MEDIA_POLICIES["office"].accepts(v) for k, v in samples.items()}}))
+""")
+    assert ours == got == {"office": True, "last": True, "plain": False, "short": False,
+                           "eocd": False, "pdf": False, "29": False, "30": True}

@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from conftest import casa_eval
 
 NEEDS = ("the Casa release with plugin calls to Casa (callsCasa), the driver "
-         "sweep (casa.driverSweep), session.long_runs, own_chat and the persona avatar")
+         "sweep (casa.driverSweep), session.long_runs, own_chat, the persona avatar "
+         "and the office media kind (Casa 0.395.0)")
 
 
 def test_casa_has_the_release_this_component_needs(casa):
@@ -39,10 +42,12 @@ out["own_chat"] = "own_chat" in schema["properties"]
 pm = json.loads((Path(plugin_store.__file__).parent
                  / "defaults/schema/persona-manifest.v1.json").read_text())
 out["avatar"] = "avatar.jpg" in pm["properties"]["files"]["items"]["properties"]["path"]["enum"]
+import media_policies
+out["office"] = "office" in media_policies.MEDIA_POLICIES
 print(json.dumps(out))
 """)
     assert got == {"callsCasa": True, "driverSweep": True, "long_runs": True,
-                   "own_chat": True, "avatar": True}, (
+                   "own_chat": True, "avatar": True, "office": True}, (
         f"CASA_ROOT is a Casa revision without {NEEDS}: {got}. Pin "
         "tests/casa-pin.txt to a main commit that contains it.")
 
@@ -98,3 +103,23 @@ def test_every_result_casa_parses_is_never_cut():
                       .read_text("utf-8"))["casa"]
     for name in (casa["driverSweep"], casa["stopTool"], "apply_tap"):
         assert tooling.TOOLS[name]["receipt"] is True, name
+
+
+def test_the_fake_broker_takes_exactly_casas_media_kinds(casa, broker):
+    """The test double accepts the kinds the pinned Casa accepts, no more and no fewer: its
+    list is Casa's, and its deposit route takes each of them and refuses any other."""
+    import casa_broker
+    import fakebroker
+    got = casa_eval(casa, """
+import media_policies
+print(json.dumps(sorted(media_policies.MEDIA_POLICIES)))
+""")
+    assert set(got) == fakebroker.MEDIA_KINDS
+    for n, kind in enumerate(got):
+        assert casa_broker.deposit_file("file", "/p", kind=kind, caption="", filename=None,
+                                        key=f"kind-{n}"), kind
+    for kind in ("video", "spreadsheet", ""):
+        with pytest.raises(casa_broker.DepositFailed) as e:
+            casa_broker.deposit_file("file", "/p", kind=kind, caption="", filename=None,
+                                     key="kind-refused")
+        assert e.value.code == "bad_kind", kind

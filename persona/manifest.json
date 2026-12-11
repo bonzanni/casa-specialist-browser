@@ -17,8 +17,8 @@
       "path": "persona.yaml",
       "type": "file",
       "executable": false,
-      "checksum": "sha256:e3845570915ad3e0260fa9b9faa20b8ae0caa5a10417912a98f5316824ecbc86"
+      "checksum": "sha256:243a976fd5589ba8e45c7cc5ca457e771ba9543ade0821cae2b55fbd6afca6f5"
     }
   ],
-  "checksum": "sha256:96d51c7685ae651776193dfa1db7eb76156f60363dd2efd3feb352d481e79f87"
+  "checksum": "sha256:69744dd8827feef265f430053ff7d4cc01d6f96968521bb7985273f480f59d1e"
 }

@@ -30,7 +30,7 @@ from typing import Any
 from aiohttp import web
 
 KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
-MEDIA_KINDS = {"document", "photo", "zip", "text", "audio", "video", "voice"}
+MEDIA_KINDS = {"document", "photo", "zip", "text", "office", "audio", "voice"}
 MAX_VALUE_BYTES = 64 * 1024
 CONTINUE_REASONS = ("operator_answer", "next_run", "sweep")
 JUDGEMENT_KINDS = ("action", "rejudge", "login_item", "signin", "sign_in")
